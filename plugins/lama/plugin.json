@@ -1,0 +1,23 @@
+{
+  "api": 1,
+  "id": "lama",
+  "name": "KI-Retusche schnell (LaMa)",
+  "version": "1.0.0",
+  "description": "Füllt markierte Einblendungen Bild für Bild mit dem Bildmodell Big-LaMa auf. Sehr viel schneller als ProPainter und gut bei ruhigem Hintergrund; bei bewegtem Hintergrund kann es leicht flimmern, weil die Nachbarbilder nicht einbezogen werden.",
+  "license": "LaMa: Apache License 2.0",
+  "homepage": "https://github.com/advimman/lama",
+  "download_size": "ca. 3,5 GB (PyTorch mit CUDA, Modell ca. 200 MB; PyTorch wird mit anderen Plugins aus dem uv-Cache geteilt)",
+  "requires": "NVIDIA-Grafikkarte empfohlen (läuft auch auf der CPU, dann langsam); uv",
+  "method": {
+    "key": "lama",
+    "label": "KI schnell",
+    "tip": "KI-Retusche schnell: füllt jedes Bild einzeln auf (LaMa)"
+  },
+  "install": [
+    {"label": "Python-Umgebung anlegen", "run": ["{uv}", "venv", "--python", "3.11", "--allow-existing", "{env}"]},
+    {"label": "PyTorch mit CUDA laden (ca. 3 GB)", "run": ["{uv}", "pip", "install", "--python", "{python}", "--index-url", "https://download.pytorch.org/whl/cu130", "torch==2.14.1+cu130"]},
+    {"label": "Weitere Pakete laden", "run": ["{uv}", "pip", "install", "--python", "{python}", "-r", "{plugin}/requirements.lock"]},
+    {"label": "LaMa-Modell laden, prüfen", "run": ["{python}", "-u", "{plugin}/setup_assets.py"]}
+  ],
+  "runner": ["{python}", "-u", "{plugin}/runner.py"]
+}

@@ -1,0 +1,617 @@
+"""ffprobe/ffmpeg-Hilfen und Exportplanung."""
+import bisect
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import Optional
+
+NO_WIN = 0x08000000 if os.name == "nt" else 0
+PAD = 0.3  # Sicherheitsrand in Sekunden vor/nach jeder Einblendung
+
+
+def _find(name):
+    exe = name + (".exe" if os.name == "nt" else "")
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(sys.executable)
+        for d in (base, os.path.join(base, "ffmpeg"), os.path.join(base, "ffmpeg", "bin")):
+            p = os.path.join(d, exe)
+            if os.path.isfile(p):
+                return p
+    return shutil.which(name)
+
+
+FFMPEG = _find("ffmpeg")
+FFPROBE = _find("ffprobe")
+
+
+def run(args):
+    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          creationflags=NO_WIN)
+
+
+@dataclass
+class Mark:
+    id: int
+    kind: str  # region | cut | intro | outro | crop
+    start: float
+    end: Optional[float] = None
+    rect: Optional[list] = None  # x, y, w, h in Player-Koordinaten (native Videogröße)
+    name: str = ""
+    method: Optional[str] = None  # nur Einblendungen: delogo | blur | box (None = Standard)
+
+
+KIND_LABEL = {"region": "Einblendung", "cut": "Schnitt", "intro": "Intro", "outro": "Outro", "crop": "Zuschnitt"}
+METHODS = [("delogo", "Retusche"), ("blur", "Unschärfe"), ("box", "Schwarz")]
+BUILTIN = {k for k, _ in METHODS}
+METHOD_TIP = {"delogo": "Aus der Umgebung auffüllen", "blur": "Unscharf machen", "box": "Schwarz abdecken"}
+CODEC_NAME = {"h264": "H.264", "hevc": "H.265", "vp9": "VP9", "vp8": "VP8", "av1": "AV1", "mpeg4": "MPEG-4",
+              "mpeg2video": "MPEG-2", "prores": "ProRes", "mjpeg": "MJPEG", "wmv2": "WMV"}
+
+
+def fmt_time(s, ms=False):
+    if s is None:
+        return "…"
+    s = max(0.0, s)
+    h, m, sec = int(s // 3600), int(s % 3600 // 60), s % 60
+    if ms:
+        sec_s = f"{sec:06.3f}"
+    else:
+        sec_s = f"{sec:04.1f}"
+    return f"{h}:{m:02d}:{sec_s}" if h else f"{m:02d}:{sec_s}"
+
+
+def parse_time(text):
+    t = text.strip().replace(",", ".")
+    if not t:
+        return None
+    try:
+        parts = [float(p) for p in t.split(":")]
+    except ValueError:
+        return None
+    if len(parts) > 3 or any(p < 0 for p in parts):
+        return None
+    v = 0.0
+    for p in parts:
+        v = v * 60 + p
+    return v
+
+
+_ENCODERS = None
+
+
+def encoders():
+    global _ENCODERS
+    if _ENCODERS is None:
+        out = run([FFMPEG, "-hide_banner", "-encoders"]).stdout
+        _ENCODERS = set(re.findall(r"^\s[VAS][A-Z.]{5}\s+(\S+)", out, re.M))
+    return _ENCODERS
+
+
+def _int(x):
+    try:
+        return int(float(x))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _tag_bps(stream):
+    for k, v in (stream.get("tags") or {}).items():
+        if k.upper().startswith("BPS"):
+            return _int(v)
+    return 0
+
+
+def probe(path):
+    r = run([FFPROBE, "-v", "error", "-show_streams", "-show_format", "-of", "json", path])
+    d = json.loads(r.stdout or "{}")
+    streams = d.get("streams", [])
+    v = next((s for s in streams if s.get("codec_type") == "video"
+              and not (s.get("disposition") or {}).get("attached_pic")), None)
+    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not v:
+        raise ValueError("Keine Videospur gefunden.")
+    fmt = d.get("format", {})
+    w, h = int(v["width"]), int(v["height"])
+    rot = 0
+    for sd in v.get("side_data_list", []) or []:
+        if "rotation" in sd:
+            rot = int(float(sd["rotation"]))
+    if "rotate" in (v.get("tags") or {}):
+        rot = int(v["tags"]["rotate"])
+    if abs(rot) % 180 == 90:
+        w, h = h, w
+    fps = 25.0
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        try:
+            num, den = v.get(key, "0/0").split("/")
+            f = float(num) / float(den)
+            if 1 <= f <= 240:
+                fps = f
+                break
+        except (ValueError, ZeroDivisionError):
+            pass
+    dur = float(fmt.get("duration") or v.get("duration") or 0)
+    if dur <= 0:
+        raise ValueError("Die Videolänge kann nicht ermittelt werden.")
+    abr = (_int(a.get("bit_rate")) or _tag_bps(a) or 128_000) if a else 0
+    vbr = _int(v.get("bit_rate")) or _tag_bps(v)
+    if not vbr:
+        total = _int(fmt.get("bit_rate")) or int(os.path.getsize(path) * 8 / dur)
+        vbr = max(300_000, total - abr - 20_000)
+    return {
+        "w": w, "h": h, "fps": fps, "dur": dur, "start": float(fmt.get("start_time") or 0),
+        "ext": os.path.splitext(path)[1].lower(),
+        "vcodec": v.get("codec_name", ""), "profile": v.get("profile", ""), "pix_fmt": v.get("pix_fmt", ""),
+        "vbitrate": vbr, "vtag": v.get("codec_tag_string", ""),
+        "colors": {k: v.get(k) for k in ("color_primaries", "color_transfer", "color_space", "color_range")},
+        "audio": a is not None,
+        "acodec": a.get("codec_name", "") if a else "", "abitrate": abr,
+        "asr": _int(a.get("sample_rate")) if a else 0, "ach": _int(a.get("channels")) if a else 0,
+    }
+
+
+def keyframes(path, start=0.0):
+    r = run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags",
+             "-of", "csv=p=0", path])
+    kf = []
+    for line in r.stdout.splitlines():
+        p = line.split(",")
+        if len(p) >= 2 and "K" in p[1] and p[0] not in ("", "N/A"):
+            try:
+                kf.append(float(p[0]) - start)
+            except ValueError:
+                pass
+    return sorted(kf)
+
+
+# --------------------------------------------------------------------------- Intervalle
+
+def removed_intervals(marks, dur):
+    iv = []
+    for m in marks:
+        if m.kind in ("intro", "outro", "cut"):
+            e = m.end if m.end is not None else dur
+            s, e = max(0.0, min(m.start, e)), min(dur, max(m.start, e))
+            if e - s > 0.01:
+                iv.append([s, e])
+    iv.sort()
+    merged = []
+    for s, e in iv:
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return merged
+
+
+def keep_intervals(marks, dur):
+    keep, t = [], 0.0
+    for s, e in removed_intervals(marks, dur):
+        if s - t > 0.04:
+            keep.append((t, s))
+        t = e
+    if dur - t > 0.04:
+        keep.append((t, dur))
+    return keep
+
+
+def snap_keep(keep, kfs):
+    """Segmentanfänge auf den nächstgelegenen Keyframe legen (für verlustfreies Kopieren)."""
+    out, dev = [], 0.0
+    for a, b in keep:
+        if a > 0.001 and kfs:
+            i = bisect.bisect_left(kfs, a)
+            cands = [kfs[j] for j in (i - 1, i) if 0 <= j < len(kfs) and kfs[j] < b - 0.05]
+            if not cands:
+                continue
+            a2 = min(cands, key=lambda k: abs(k - a))
+            dev = max(dev, abs(a2 - a))
+            a = a2
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out, dev
+
+
+# --------------------------------------------------------------------------- Filter
+
+def to_pixels(rect, info, scale, min_size=4, border=2):
+    W, H = info["w"], info["h"]
+    sx, sy = scale
+    x, y, w, h = rect
+    x1, y1 = int(round(x * sx)), int(round(y * sy))
+    x2, y2 = int(round((x + w) * sx)), int(round((y + h) * sy))
+    x1, y1 = max(border, x1) & ~1, max(border, y1) & ~1
+    x2, y2 = min(W - border, x2), min(H - border, y2)
+    w, h = max(min_size, x2 - x1) & ~1, max(min_size, y2 - y1) & ~1
+    x1, y1 = min(x1, W - border - w) & ~1, min(y1, H - border - h) & ~1
+    return x1, y1, w, h
+
+
+def crop_pixels(mark, info, scale):
+    x, y, w, h = to_pixels(mark.rect, info, scale, min_size=16, border=0)
+    return x, y, w, h
+
+
+def active_crop(marks, info, scale):
+    m = next((m for m in marks if m.kind == "crop" and m.rect), None)
+    if not m:
+        return None
+    c = crop_pixels(m, info, scale)
+    return None if (c[2], c[3]) == (info["w"] & ~1, info["h"] & ~1) and c[:2] == (0, 0) else c
+
+
+def video_filters(label, info, marks, method, scale, offset=0.0, length=None, ai=None):
+    """ai: {mark_id: (eingangsindex, t0, x, y)} für Einblendungen, die ein Plugin vorab berechnet hat."""
+    dur, parts, ai = info["dur"], [], ai or {}
+    for i, m in enumerate(m for m in marks if m.kind == "region" and m.rect):
+        s = max(0.0, m.start - PAD) - offset
+        e = min(dur, (m.end if m.end is not None else dur) + PAD) - offset
+        if e < 0 or (length is not None and s > length):
+            continue
+        x, y, w, h = to_pixels(m.rect, info, scale)
+        en = f"enable='between(t,{max(0.0, s):.3f},{e:.3f})'"
+        how = m.method or method
+        if how not in BUILTIN:
+            if m.id not in ai:
+                raise ValueError(f"Die Entfernungsart „{how}“ ist nicht verfügbar – Plugin installieren und "
+                                 f"aktivieren oder bei der Einblendung eine andere Art wählen.")
+            idx, t0, ax, ay = ai[m.id]
+            parts.append(f"[{idx}:v]setpts=PTS-STARTPTS+({t0 - offset:.6f})/TB[ai{i}];"
+                         f"[{label}][ai{i}]overlay={ax}:{ay}:eof_action=pass:{en}[r{i}]")
+        elif how == "blur":
+            r = max(1, min(30, min(w, h) // 4 - 1))
+            parts.append(f"[{label}]split[ra{i}][rb{i}];[rb{i}]crop={w}:{h}:{x}:{y},boxblur={r}:2[rk{i}];"
+                         f"[ra{i}][rk{i}]overlay={x}:{y}:{en}[r{i}]")
+        elif how == "box":
+            parts.append(f"[{label}]drawbox=x={x}:y={y}:w={w}:h={h}:color=black:t=fill:{en}[r{i}]")
+        else:
+            parts.append(f"[{label}]delogo=x={x}:y={y}:w={w}:h={h}:{en}[r{i}]")
+        label = f"r{i}"
+    c = active_crop(marks, info, scale)
+    if c:
+        parts.append(f"[{label}]crop={c[2]}:{c[3]}:{c[0]}:{c[1]}[crp]")
+        label = "crp"
+    return parts, label
+
+
+def _trim_concat(label, keep, video):
+    k = "v" if video else "a"
+    trim, setpts = ("trim", "setpts") if video else ("atrim", "asetpts")
+    if len(keep) == 1:
+        a, b = keep[0]
+        return [f"[{label}]{trim}=start={a:.3f}:end={b:.3f},{setpts}=PTS-STARTPTS[{k}cut]"], f"{k}cut"
+    n = len(keep)
+    parts = [f"[{label}]{'split' if video else 'asplit'}={n}" + "".join(f"[{k}s{i}]" for i in range(n))]
+    for i, (a, b) in enumerate(keep):
+        parts.append(f"[{k}s{i}]{trim}=start={a:.3f}:end={b:.3f},{setpts}=PTS-STARTPTS[{k}t{i}]")
+    parts.append("".join(f"[{k}t{i}]" for i in range(n)) + f"concat=n={n}:v={int(video)}:a={int(not video)}[{k}cut]")
+    return parts, f"{k}cut"
+
+
+# --------------------------------------------------------------------------- Encoder (wie Original)
+
+VENC = {"h264": "libx264", "hevc": "libx265", "vp9": "libvpx-vp9", "vp8": "libvpx", "av1": "libsvtav1",
+        "mpeg4": "mpeg4", "mpeg2video": "mpeg2video", "mpeg1video": "mpeg1video", "prores": "prores_ks",
+        "mjpeg": "mjpeg", "wmv2": "wmv2", "msmpeg4v3": "msmpeg4"}
+AENC = {"aac": "aac", "mp3": "libmp3lame", "opus": "libopus", "vorbis": "libvorbis", "ac3": "ac3", "eac3": "eac3",
+        "flac": "flac", "alac": "alac", "pcm_s16le": "pcm_s16le", "pcm_s24le": "pcm_s24le", "wmav2": "wmav2",
+        "mp2": "mp2"}
+LOSSLESS_A = {"flac", "alac", "pcm_s16le", "pcm_s24le"}
+
+
+def video_encoder(info):
+    enc = VENC.get(info["vcodec"])
+    return enc if enc in encoders() else "libx264"
+
+
+def video_encode_args(info, gop=None):
+    enc = video_encoder(info)
+    br = info["vbitrate"]
+    a = ["-c:v", enc]
+    if enc in ("libx264", "libx265"):
+        a += ["-preset", "medium"]
+    elif enc in ("libvpx-vp9", "libvpx"):
+        a += ["-deadline", "good", "-cpu-used", "2", "-row-mt", "1"]
+    elif enc == "libsvtav1":
+        a += ["-preset", "8"]
+    if enc == "prores_ks":
+        pass
+    elif br:
+        a += ["-b:v", str(br)]
+        if enc in ("libx264", "libx265", "libvpx-vp9", "libvpx", "mpeg4", "mpeg2video"):
+            a += ["-maxrate", str(int(br * 1.5)), "-bufsize", str(br * 2)]
+    prof = (info.get("profile") or "").lower()
+    if enc == "libx264" and prof in ("baseline", "constrained baseline", "main", "high"):
+        a += ["-profile:v", "baseline" if "baseline" in prof else prof]
+    if enc == "libx265" and prof in ("main", "main 10"):
+        a += ["-profile:v", prof.replace(" ", "")]
+    if info.get("pix_fmt") and info["vcodec"] in VENC:
+        a += ["-pix_fmt", info["pix_fmt"]]
+    if gop and enc not in ("prores_ks", "mjpeg"):
+        a += ["-g", str(gop)]
+    c = info.get("colors") or {}
+    for opt, key in (("-color_primaries", "color_primaries"), ("-color_trc", "color_transfer"),
+                     ("-colorspace", "color_space"), ("-color_range", "color_range")):
+        if c.get(key) and c[key] not in ("unknown", "reserved"):
+            a += [opt, c[key]]
+    if enc == "libx265" and info["ext"] in (".mp4", ".m4v", ".mov"):
+        a += ["-tag:v", "hvc1"]
+    return a
+
+
+def audio_encoder(info):
+    enc = AENC.get(info["acodec"])
+    return enc if enc in encoders() else "aac"
+
+
+def audio_encode_args(info):
+    enc = audio_encoder(info)
+    a = ["-c:a", enc]
+    if info["acodec"] not in LOSSLESS_A and info["abitrate"]:
+        a += ["-b:a", str(info["abitrate"])]
+    if info["ach"]:
+        a += ["-ac", str(info["ach"])]
+    return a
+
+
+def out_sample_rate(info):
+    if audio_encoder(info) == "libopus":
+        return 48000
+    return info["asr"] or 48000
+
+
+def gop_from_keyframes(kfs, fps):
+    if len(kfs) < 3:
+        return None
+    gaps = sorted(b - a for a, b in zip(kfs, kfs[1:]) if b > a)
+    g = int(round(gaps[len(gaps) // 2] * fps))
+    return g if 1 <= g <= 1000 else None
+
+
+def loudnorm(target, meas=None, json_out=False):
+    f = f"loudnorm=I={target}:TP=-1.5:LRA=11"
+    if json_out:
+        f += ":print_format=json"
+    if meas:
+        f += (f":measured_I={meas['input_i']}:measured_TP={meas['input_tp']}:measured_LRA={meas['input_lra']}"
+              f":measured_thresh={meas['input_thresh']}:offset={meas['target_offset']}:linear=true")
+    return f
+
+
+def parse_loudnorm(stderr):
+    m = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", stderr, re.S)
+    if not m:
+        return None
+    try:
+        d = json.loads(m[-1])
+    except json.JSONDecodeError:
+        return None
+    keys = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+    if not all(k in d for k in keys):
+        return None
+    try:
+        if any(abs(float(d[k])) == float("inf") for k in keys):
+            return None
+    except ValueError:
+        return None
+    return d
+
+
+# --------------------------------------------------------------------------- Exportplan
+
+class Plan:
+    def __init__(self):
+        self.analysis = None   # ffmpeg-Argumente der Lautheitsmessung oder None
+        self.final = None      # fn(messwerte) -> ffmpeg-Argumente
+        self.total = 0.0       # Dauer des Ergebnisses
+        self.summary = ""
+        self.reencode = False
+        self.mode = ""         # kurze Beschreibung für die Ergebnis-Übersicht
+        self.note = ""         # Hinweis zur Schnittgenauigkeit
+        self.size = 0          # geschätzte Dateigröße in Byte
+
+
+def _concat_list(path, segs, start, listfile):
+    esc = path.replace("\\", "/").replace("'", "'\\''")
+    lines = ["ffconcat version 1.0"]
+    for a, b in segs:
+        lines += [f"file '{esc}'", f"inpoint {a + start:.6f}", f"outpoint {b + start:.6f}"]
+    with open(listfile, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _ai_inputs(clips, first):
+    args, ai = [], {}
+    for n, c in enumerate(clips or []):
+        args += ["-i", c.path]
+        ai[c.mark_id] = (first + n, c.t0, c.x, c.y)
+    return args, ai
+
+
+def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, tmpdir=None, clips=None):
+    """tmpdir=None: nur planen/beschreiben, keine Dateien schreiben. clips: KI-Ausschnitte (plugins.AiClip)."""
+    dur = info["dur"]
+    removed = removed_intervals(marks, dur)
+    keep = keep_intervals(marks, dur)
+    if not keep:
+        raise ValueError("Es würde nichts vom Video übrig bleiben.")
+    cutting = bool(removed)
+    has_vfx = any(m.kind == "region" and m.rect for m in marks) or active_crop(marks, info, scale) is not None
+    has_audio = info["audio"]
+    loud = has_audio and loud_target is not None
+    if not cutting and not has_vfx and not loud:
+        raise ValueError("Es ist noch nichts markiert.")
+    plan = Plan()
+    plan.reencode = has_vfx or (cutting and exact)
+    ext = os.path.splitext(out)[1].lower()
+    tail = ["-map_metadata", "0"]
+    if ext in (".mp4", ".m4v", ".mov"):
+        tail += ["-movflags", "+faststart"]
+    tail += ["-progress", "pipe:1", "-nostats", out]
+    base = [FFMPEG, "-hide_banner", "-nostdin", "-y"]
+    vname = CODEC_NAME.get(info["vcodec"], info["vcodec"].upper())
+
+    if not plan.reencode:
+        if cutting:
+            if kfs is None:
+                raise ValueError("Keyframes werden noch ermittelt …")
+            segs, dev = snap_keep(keep, kfs)
+            if not segs:
+                raise ValueError("Es würde nichts vom Video übrig bleiben.")
+            listfile = os.path.join(tmpdir, "schnitt.ffconcat") if tmpdir else None
+            if listfile:
+                _concat_list(path, segs, info["start"], listfile)
+            inp = ["-f", "concat", "-safe", "0", "-i", listfile or "-"]
+            plan.total = sum(b - a for a, b in segs)
+        else:
+            dev = 0.0
+            inp = ["-i", path]
+            plan.total = dur
+        if loud:
+            plan.analysis = base + inp + ["-map", "0:a:0", "-af", loudnorm(loud_target, json_out=True),
+                                          "-f", "null", "-progress", "pipe:1", "-nostats", "-"]
+
+        def final(meas):
+            args = base + inp + ["-map", "0:v:0"] + (["-map", "0:a:0"] if has_audio else []) + ["-c:v", "copy"]
+            if has_audio:
+                if loud:
+                    args += ["-af", f"{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)}"]
+                    args += audio_encode_args(info)
+                else:
+                    args += ["-c:a", "copy"]
+            return args + ["-avoid_negative_ts", "make_zero"] + tail
+
+        plan.final = final
+        s = f"Video ({vname}) wird verlustfrei übernommen."
+        plan.mode = "verlustfrei kopiert"
+        if cutting and dev > 0.05:
+            plan.note = f"auf Keyframes, bis {dev:.1f} s Abweichung".replace(".", ",")
+            s += f" Schnitte liegen auf Keyframes (bis {dev:.1f} s Abweichung)".replace(".", ",") + "."
+        plan.summary = s
+        try:
+            plan.size = int(os.path.getsize(path) * plan.total / dur)
+        except OSError:
+            plan.size = 0
+        return plan
+
+    ai_args, ai = _ai_inputs(clips, 1)
+    vparts, vlabel = video_filters("0:v:0", info, marks, method, scale, ai=ai)
+    if cutting:
+        p, vlabel = _trim_concat(vlabel, keep, True)
+        vparts += p
+    aparts, alabel = (_trim_concat("0:a:0", keep, False) if has_audio and cutting else ([], "0:a:0"))
+    plan.total = sum(b - a for a, b in keep)
+    venc = video_encode_args(info, gop_from_keyframes(kfs or [], info["fps"]))
+    if loud:
+        g = ";".join(aparts + [f"[{alabel}]{loudnorm(loud_target, json_out=True)}[aout]"])
+        plan.analysis = base + ["-i", path, "-filter_complex", g, "-map", "[aout]", "-f", "null",
+                                "-progress", "pipe:1", "-nostats", "-"]
+
+    def final(meas):
+        ap, al = list(aparts), alabel
+        if loud:
+            ap.append(f"[{al}]{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)}[aout]")
+            al = "aout"
+        args = base + ["-i", path] + ai_args + ["-filter_complex", ";".join(vparts + ap), "-map", f"[{vlabel}]"]
+        if has_audio:
+            args += ["-map", f"[{al}]" if ap else "0:a:0"]
+        args += venc
+        if has_audio:
+            args += audio_encode_args(info) if ap else ["-c:a", "copy"]
+        return args + tail
+
+    plan.final = final
+    br = f"{info['vbitrate'] / 1e6:.1f}".replace(".", ",")
+    plan.summary = f"Video wird neu kodiert: {vname}, {br} Mbit/s wie das Original."
+    plan.mode = f"neu kodiert ({vname}, {br} Mbit/s)"
+    plan.size = int((info["vbitrate"] + (info["abitrate"] if has_audio else 0)) * plan.total / 8 * 1.01)
+    return plan
+
+
+def plan_preview(path, before, after, info, marks, method, scale, a, b, clips=None):
+    ai_args, ai = _ai_inputs(clips, 1)
+    vparts, vlabel = video_filters("pv", info, marks, method, scale, offset=a, length=b - a, ai=ai)
+    if not vparts:
+        raise ValueError("Im Vorschaubereich ist keine Einblendung und kein Zuschnitt markiert.")
+    graph = ";".join(["[0:v:0]split[ov][pv]"] + vparts)
+    enc = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p"]
+    aud = (["-map", "0:a:0", "-c:a", "aac"] if info["audio"] else [])
+    return [FFMPEG, "-hide_banner", "-nostdin", "-y", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", path, *ai_args,
+            "-filter_complex", graph,
+            "-map", "[ov]", *aud, *enc, before,
+            "-map", f"[{vlabel}]", *aud, *enc, "-progress", "pipe:1", "-nostats", after]
+
+
+# --------------------------------------------------------------------------- Analysen für die Oberfläche
+
+def thumb_size(info, height):
+    w = max(2, int(round(height * info["w"] / max(1, info["h"]))) & ~1)
+    return w, height & ~1
+
+
+def thumbnails(path, info, count, height, on_frame, stop=lambda: False):
+    """Liefert count Vorschaubilder (rgb24-Bytes) gleichmäßig über das Video verteilt.
+    Dekodiert nur Keyframes, damit es auch bei langen Videos schnell geht."""
+    tw, th = thumb_size(info, height)
+    step = info["dur"] / count
+    size = tw * th * 3
+    args = [FFMPEG, "-v", "error", "-nostdin", "-skip_frame", "nokey", "-i", path, "-an", "-sn", "-dn",
+            "-vf", f"fps=1/{step:.6f}:round=near,scale={tw}:{th}:flags=bilinear",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WIN)
+    i = 0
+    try:
+        while i < count and not stop():
+            buf = proc.stdout.read(size)
+            if not buf or len(buf) < size:
+                break
+            on_frame(i * step, tw, th, buf)
+            i += 1
+    finally:
+        proc.kill()
+        proc.wait()
+    return i
+
+
+def waveform(path, rate=100):
+    """Spitzenpegel der ersten Tonspur, rate Werte pro Sekunde, 0..1."""
+    import array
+    sub = 8
+    r = subprocess.run([FFMPEG, "-v", "error", "-nostdin", "-i", path, "-map", "0:a:0", "-vn", "-ac", "1",
+                        "-ar", str(rate * sub), "-f", "s16le", "-"], capture_output=True, creationflags=NO_WIN)
+    a = array.array("h")
+    a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
+    if sys.byteorder != "little":
+        a.byteswap()
+    peaks = [max(max(a[i:i + sub]), -min(a[i:i + sub])) for i in range(0, len(a) - sub + 1, sub)]
+    if not peaks:
+        return []
+    top = sorted(peaks)[int(len(peaks) * 0.995)]  # einzelne Knackser nicht als Maßstab nehmen
+    if top <= 0:
+        return []
+    return [min(1.0, p / top) ** 0.7 for p in peaks]
+
+
+def detect_borders(path, info):
+    """Schwarze Ränder an mehreren Stellen messen; liefert das größte gefundene Bild (x, y, w, h) in Pixeln."""
+    dur, found = info["dur"], []
+    for frac in (0.1, 0.3, 0.5, 0.7, 0.9):
+        r = run([FFMPEG, "-hide_banner", "-nostdin", "-ss", f"{dur * frac:.2f}", "-i", path, "-frames:v", "25",
+                 "-an", "-vf", "cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"])
+        m = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
+        if m:
+            w, h, x, y = map(int, m[-1])
+            if w > 0 and h > 0:
+                found.append((x, y, x + w, y + h))
+    if not found:
+        return None
+    x1, y1 = min(f[0] for f in found), min(f[1] for f in found)
+    x2, y2 = max(f[2] for f in found), max(f[3] for f in found)
+    x2, y2 = min(info["w"], x2), min(info["h"], y2)
+    return x1, y1, x2 - x1, y2 - y1

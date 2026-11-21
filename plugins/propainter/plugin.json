@@ -1,0 +1,23 @@
+{
+  "api": 1,
+  "id": "propainter",
+  "name": "KI-Retusche (ProPainter)",
+  "version": "1.0.0",
+  "description": "Füllt markierte Einblendungen mit Video-Inpainting auf: Die KI übernimmt verdeckte Bildteile aus den Bildern davor und danach und ergänzt den Rest passend. Deutlich sauberer als Retusche, aber langsamer.",
+  "license": "ProPainter: S-Lab License 1.0 – Nutzung nur nicht-kommerziell",
+  "homepage": "https://github.com/sczhou/ProPainter",
+  "download_size": "ca. 4 GB (PyTorch mit CUDA, Modelle ca. 230 MB)",
+  "requires": "NVIDIA-Grafikkarte, empfohlen ab 6 GB Grafikspeicher; uv",
+  "method": {
+    "key": "propainter",
+    "label": "KI",
+    "tip": "KI-Retusche: füllt den Bereich aus den Nachbarbildern auf (ProPainter)"
+  },
+  "install": [
+    {"label": "Python-Umgebung anlegen", "run": ["{uv}", "venv", "--python", "3.11", "--allow-existing", "{env}"]},
+    {"label": "PyTorch mit CUDA laden (ca. 3 GB)", "run": ["{uv}", "pip", "install", "--python", "{python}", "--index-url", "https://download.pytorch.org/whl/cu130", "torch==2.14.1+cu130", "torchvision==0.29.1+cu130"]},
+    {"label": "Weitere Pakete laden", "run": ["{uv}", "pip", "install", "--python", "{python}", "-r", "{plugin}/requirements.lock"]},
+    {"label": "ProPainter und Modelle laden, prüfen", "run": ["{python}", "-u", "{plugin}/setup_assets.py"]}
+  ],
+  "runner": ["{python}", "-u", "{plugin}/runner.py"]
+}
