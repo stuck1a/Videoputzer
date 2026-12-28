@@ -57,10 +57,14 @@ def run_plan(plan):
 
 
 def fresh(name):
-    """Zielpfad in TMP, ggf. Altstand entfernen (Commit überschreibt nie)."""
+    """Zielpfad in TMP, ggf. Altstand entfernen (Commit überschreibt nie;
+    auch nummerierte Ausweich- und Sicherungsdateien früherer Läufe)."""
     p = os.path.join(TMP, name)
-    if os.path.exists(p):
-        os.remove(p)
+    base, ext = os.path.splitext(p)
+    for cand in [p] + [f"{base}_{n}{ext}" for n in range(2, 6)] + \
+            [f"{base}_sicherung{ext}"] + [f"{base}_sicherung_{n}{ext}" for n in range(2, 6)]:
+        if os.path.exists(cand):
+            os.remove(cand)
     return p
 
 
@@ -418,55 +422,203 @@ def test_insert_unknown_adur():
 check("insert_adur_unbekannt", test_insert_unknown_adur)
 
 
+def _write(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def _read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _plan_with_tmp(out, data=b"EXPORT", **kw):
+    plan = media.Plan(out, **kw)
+    _write(plan._reserve_tmp(), data)
+    return plan
+
+
 def test_commit_overwrite_identity():
-    """Nur die bestätigte Datei (Identität) wird ersetzt; eine danach
-    angelegte/ersetzte Datei am Zielpfad bleibt stehen (SaveDialog-Race)."""
+    """Bestätigtes Überschreiben mit abgesicherter Sicherung: Die
+    verdrängte Datei bleibt als _sicherung erhalten (ggf. nummeriert);
+    eine nach der Bestätigung ersetzte Datei (Dialog-Race) bleibt
+    stehen und der Export weicht nummeriert aus."""
     out = fresh("feat_commit_identity.mp4")
-    with open(out, "wb") as f:
-        f.write(b"ALT")
+    for p in (out.replace(".mp4", "_sicherung.mp4"), out.replace(".mp4", "_sicherung_2.mp4"),
+              out.replace(".mp4", "_2.mp4")):
+        if os.path.exists(p):
+            os.remove(p)
+    _write(out, b"ALT")
     identity = media.file_identity(out)
     assert identity is not None
-    # Bestätigte, unveränderte Datei wird überschrieben
-    plan = media.Plan(out, overwrite=True, overwrite_identity=identity)
-    with open(plan._reserve_tmp(), "wb") as f:
-        f.write(b"NEU")
+    plan = _plan_with_tmp(out, b"NEU", overwrite=True, overwrite_identity=identity)
     assert plan.commit() == out
-    with open(out, "rb") as f:
-        assert f.read() == b"NEU"
-    # Datei wird nach der Bestätigung ersetzt (Sentinel): nicht überschreiben
+    assert _read(out) == b"NEU"
+    assert plan.backup == out.replace(".mp4", "_sicherung.mp4"), plan.backup
+    assert _read(plan.backup) == b"ALT", "Sicherung der verdrängten Datei fehlt"
+    # Erneut überschreiben: nächste Sicherung nummeriert, alte bleibt
+    plan = _plan_with_tmp(out, b"NEUER", overwrite=True,
+                          overwrite_identity=media.file_identity(out))
+    assert plan.commit() == out and _read(out) == b"NEUER"
+    assert plan.backup == out.replace(".mp4", "_sicherung_2.mp4"), plan.backup
+    assert _read(plan.backup) == b"NEU"
+    assert _read(out.replace(".mp4", "_sicherung.mp4")) == b"ALT"
+    # Datei wird während/nach der Bestätigung ersetzt (Sentinel):
+    # Identität vor der Rückfrage gilt, Sentinel wird nicht überschrieben
     identity = media.file_identity(out)
-    plan = media.Plan(out, overwrite=True, overwrite_identity=identity)
-    with open(plan._reserve_tmp(), "wb") as f:
-        f.write(b"EXPORT")
-    with open(out, "wb") as f:
-        f.write(b"SENTINEL-nicht-ueberschreiben")
+    plan = _plan_with_tmp(out, overwrite=True, overwrite_identity=identity)
+    _write(out, b"SENTINEL-nicht-ueberschreiben")
     actual = plan.commit()
-    with open(out, "rb") as f:
-        assert f.read() == b"SENTINEL-nicht-ueberschreiben", "Sentinel überschrieben"
-    assert actual != out and actual.endswith("_2.mp4"), actual
-    with open(actual, "rb") as f:
-        assert f.read() == b"EXPORT"
-    return "bestätigte Datei ersetzt; ersetzter Sentinel intakt, Ausgabe wich auf _2 aus"
+    assert _read(out) == b"SENTINEL-nicht-ueberschreiben", "Sentinel überschrieben"
+    assert actual == out.replace(".mp4", "_2.mp4"), actual
+    assert _read(actual) == b"EXPORT" and plan.backup is None
+    # overwrite ohne bestätigte Identität überschreibt nie eine Datei
+    plan = _plan_with_tmp(out, b"EXPORT2", overwrite=True, overwrite_identity=None)
+    actual = plan.commit()
+    assert _read(out) == b"SENTINEL-nicht-ueberschreiben"
+    assert actual == out.replace(".mp4", "_3.mp4") and _read(actual) == b"EXPORT2", actual
+    # Datei taucht erst nach dem Speichern-Dialog auf (kein Überschreiben
+    # bestätigt): bleibt stehen, Export weicht aus
+    out2 = fresh("feat_commit_dialog_race.mp4")
+    plan = _plan_with_tmp(out2, overwrite=False, overwrite_identity=None)
+    _write(out2, b"SPAET-ANGELEGT")
+    actual = plan.commit()
+    assert _read(out2) == b"SPAET-ANGELEGT"
+    assert actual == out2.replace(".mp4", "_2.mp4") and _read(actual) == b"EXPORT", actual
+    return "Sicherung erhalten + nummeriert; Dialog-Race-Sentinel intakt, Export wich aus"
 
 
-check("commit_overwrite_identitaet", test_commit_overwrite_identity)
+check("commit_overwrite_sicherung", test_commit_overwrite_identity)
+
+
+def test_commit_race_window():
+    """Commit-Race im TOCTOU-Fenster: Die bestätigte Datei wird genau
+    zwischen Vorab-Prüfung und Sicherungs-Verschiebung durch eine
+    unbekannte ersetzt. Sie darf nicht verloren gehen: verifiziert
+    zurückgestellt, Export nummeriert. Blockiert eine dritte Datei die
+    Rückstellung, bleibt die unbekannte als Sicherung erhalten."""
+    real_rename = media._rename_noreplace
+
+    def swap_then_rename(sentinel):
+        done = []
+
+        def wrapper(src, dst):
+            if not done:  # erster Rename = Verschiebung in die Sicherung
+                done.append(True)
+                staging = src + ".race-staging"
+                _write(staging, sentinel)
+                os.replace(staging, src)  # unbekannte Datei ins Race-Fenster
+            return real_rename(src, dst)
+        return wrapper
+
+    out = fresh("feat_commit_race.mp4")
+    _write(out, b"BESTAETIGT")
+    plan = _plan_with_tmp(out, overwrite=True,
+                          overwrite_identity=media.file_identity(out))
+    media._rename_noreplace = swap_then_rename(b"UNBEKANNT-RACE")
+    try:
+        actual = plan.commit()
+    finally:
+        media._rename_noreplace = real_rename
+    assert _read(out) == b"UNBEKANNT-RACE", "Race-Datei nicht zurückgestellt"
+    assert actual == out.replace(".mp4", "_2.mp4") and _read(actual) == b"EXPORT", actual
+    assert plan.backup is None, plan.backup
+
+    # Rückstellung blockiert: dritte Datei erscheint am Zielpfad,
+    # unbekannte Race-Datei bleibt als Sicherung erhalten, nichts gelöscht
+    out = fresh("feat_commit_race_blocked.mp4")
+    _write(out, b"BESTAETIGT")
+    plan = _plan_with_tmp(out, overwrite=True,
+                          overwrite_identity=media.file_identity(out))
+    calls = []
+
+    def swap_and_block(src, dst):
+        calls.append((src, dst))
+        if len(calls) == 1:  # in die Sicherung: vorher unbekannte Datei unterschieben
+            staging = src + ".race-staging"
+            _write(staging, b"UNBEKANNT-RACE")
+            os.replace(staging, src)
+        elif len(calls) == 2:  # Rückstellung: Zielpfad inzwischen wieder belegt
+            _write(dst, b"DRITTE-DATEI")
+        return real_rename(src, dst)
+
+    media._rename_noreplace = swap_and_block
+    try:
+        actual = plan.commit()
+    finally:
+        media._rename_noreplace = real_rename
+    assert _read(out) == b"DRITTE-DATEI", "dritte Datei überschrieben"
+    assert plan.backup and _read(plan.backup) == b"UNBEKANNT-RACE", plan.backup
+    assert actual == out.replace(".mp4", "_2.mp4") and _read(actual) == b"EXPORT", actual
+    return "Race-Datei zurückgestellt; bei blockierter Rückstellung als Sicherung erhalten"
+
+
+check("commit_race_fenster", test_commit_race_window)
+
+
+def test_commit_unsupported_fs():
+    """Dateisystem ohne No-Clobber-Rename (und ohne Hardlinks): Ziel
+    bleibt unangetastet, Export weicht nummeriert aus (fail-closed),
+    Platzierung per exklusiver Kopie statt Ersetzen."""
+    import errno as errno_mod
+    out = fresh("feat_commit_unsupported.mp4")
+    _write(out, b"ALT")
+    plan = _plan_with_tmp(out, b"NEU", overwrite=True,
+                          overwrite_identity=media.file_identity(out))
+    real_rename, real_link = media._rename_noreplace, os.link
+
+    def no_rename(src, dst):
+        raise OSError(errno_mod.ENOSYS, "simuliert: kein renameat2")
+
+    def no_link(src, dst):
+        raise OSError(errno_mod.EPERM, "simuliert: keine Hardlinks")
+
+    media._rename_noreplace, os.link = no_rename, no_link
+    try:
+        actual = plan.commit()
+    finally:
+        media._rename_noreplace, os.link = real_rename, real_link
+    assert _read(out) == b"ALT", "Ziel trotz fehlender Sicherung überschrieben"
+    assert actual == out.replace(".mp4", "_2.mp4") and _read(actual) == b"NEU", actual
+    assert plan.backup is None
+    return "ohne No-Clobber-Rename/Hardlinks: Ziel intakt, Export nummeriert per Kopie"
+
+
+check("commit_unsupported_fs", test_commit_unsupported_fs)
+
+
+def test_batch_commit_race():
+    """Batch-Export überschreibt nie: Eine erst nach der Planung am
+    Zielpfad angelegte Datei bleibt stehen, das Item weicht aus."""
+    out = fresh("feat_batch_race_normalisiert.mp4")
+    item = batch.BatchItem(path=os.path.join(TMP, "feat_batch_race.mp4"), out=out,
+                           plan=media.Plan(out))
+    _write(item.plan._reserve_tmp(), b"BATCH-EXPORT")
+    _write(out, b"SPAET-ANGELEGT")  # Race nach der Batch-Planung
+    actual = batch.commit(item)
+    assert _read(out) == b"SPAET-ANGELEGT", "Batch hat späte Datei überschrieben"
+    assert actual == out.replace(".mp4", "_2.mp4") and _read(actual) == b"BATCH-EXPORT", actual
+    assert item.out == actual
+    return "späte Datei am Batch-Ziel intakt, Item wich nummeriert aus"
+
+
+check("batch_commit_race", test_batch_commit_race)
 
 
 def test_commit_failure_cleanup():
-    """PermissionError beim Replace: Temp bleibt registriert, cleanup räumt ab."""
+    """Platzierung schlägt fehl: Temp bleibt registriert, cleanup räumt
+    ab, die verdrängte Datei bleibt als Sicherung erhalten."""
     out = fresh("feat_commit_fail.mp4")
-    with open(out, "wb") as f:
-        f.write(b"ALT")
-    plan = media.Plan(out, overwrite=True, overwrite_identity=media.file_identity(out))
-    tmp = plan._reserve_tmp()
-    with open(tmp, "wb") as f:
-        f.write(b"NEU")
-    real_replace = os.replace
+    _write(out, b"ALT")
+    plan = _plan_with_tmp(out, b"NEU", overwrite=True,
+                          overwrite_identity=media.file_identity(out))
+    tmp = plan._tmp
+    real_place = media._place_noreplace
 
     def denied(src, dst):
         raise PermissionError("simuliert")
 
-    os.replace = denied
+    media._place_noreplace = denied
     try:
         try:
             plan.commit()
@@ -474,13 +626,13 @@ def test_commit_failure_cleanup():
         except PermissionError:
             pass
     finally:
-        os.replace = real_replace
+        media._place_noreplace = real_place
     assert os.path.exists(tmp), "Temp-Datei schon weg"
+    assert plan.backup and _read(plan.backup) == b"ALT", plan.backup
     plan.cleanup()
     assert not os.path.exists(tmp), "cleanup hat Temp-Datei nicht entfernt"
-    with open(out, "rb") as f:
-        assert f.read() == b"ALT"
-    return "Replace-PermissionError -> cleanup entfernt Temp, Ziel unverändert"
+    assert _read(plan.backup) == b"ALT", "cleanup hat Sicherung entfernt"
+    return "Platzierungs-PermissionError -> cleanup entfernt Temp, Sicherung erhalten"
 
 
 check("commit_fehler_cleanup", test_commit_failure_cleanup)

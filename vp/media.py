@@ -1,9 +1,12 @@
 """ffprobe/ffmpeg-Hilfen und Exportplanung."""
 import bisect
+import ctypes
+import errno
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -409,26 +412,116 @@ def parse_loudnorm(stderr):
 # --------------------------------------------------------------------------- Exportplan
 
 def file_identity(path):
-    """Identität einer vorhandenen Datei (Gerät, Inode, Größe, mtime)
-    oder None. Damit lässt sich prüfen, ob am Zielpfad noch genau die
-    Datei liegt, deren Überschreiben der Nutzer bestätigt hat – eine
-    erst danach angelegte oder ersetzte Datei hat eine andere Identität."""
+    """Identität einer vorhandenen regulären Datei (Gerät, Inode, Größe,
+    mtime) oder None. Damit lässt sich prüfen, ob am Zielpfad noch genau
+    die Datei liegt, deren Überschreiben der Nutzer bestätigt hat – eine
+    erst danach angelegte oder ersetzte Datei hat eine andere Identität.
+    Allein die Prüfung vor einem os.replace wäre aber ein TOCTOU-Fenster;
+    commit() sichert die tatsächlich verdrängte Datei deshalb erst per
+    No-Clobber-Verschiebung und verifiziert ihre Identität an der
+    Sicherung, statt sich auf die Vorab-Prüfung zu verlassen."""
     try:
         st = os.stat(path)
     except OSError:
         return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _rename_noreplace(src, dst):
+    """src atomar nach dst verschieben, ohne eine vorhandene Datei zu
+    ersetzen – auch nicht eine, die erst im selben Moment an dst
+    auftaucht. FileExistsError, wenn dst existiert; OSError (z. B.
+    ENOSYS/EINVAL), wenn Plattform/Dateisystem das nicht kann. Aufrufer
+    müssen dann fail-closed ausweichen statt zu ersetzen."""
+    if os.name == "nt":
+        os.rename(src, dst)  # Windows: schlägt fehl statt zu ersetzen
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux"):
+        # renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)
+        nr = {"x86_64": 316, "aarch64": 276, "i386": 353, "armv7l": 382}.get(os.uname().machine)
+        if nr is None:
+            raise OSError(errno.ENOSYS, "renameat2 auf dieser Architektur unbekannt", src, dst)
+        ret = libc.syscall(nr, -100, os.fsencode(src), -100, os.fsencode(dst), 1)
+    elif sys.platform == "darwin":
+        ret = libc.renamex_np(os.fsencode(src), os.fsencode(dst), 0x00000004)  # RENAME_EXCL
+    else:
+        raise OSError(errno.ENOSYS, "No-Clobber-Rename auf dieser Plattform unbekannt", src, dst)
+    if ret != 0:
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err), src, dst)
+        raise OSError(err, os.strerror(err), src, dst)
+
+
+def _place_noreplace(tmp, cand):
+    """Eigene Temp-Datei ohne Überschreiben an cand bringen.
+    FileExistsError, wenn cand (inzwischen) existiert; andere OSError
+    lassen tmp registriert, damit cleanup() sie entfernen kann."""
+    try:
+        _rename_noreplace(tmp, cand)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass  # Dateisystem ohne No-Clobber-Rename (z. B. exFAT): weiter unten
+    try:
+        os.link(tmp, cand)  # atomar, schlägt fehl statt zu überschreiben
+    except FileExistsError:
+        raise
+    except OSError:
+        # Auch keine Hardlinks: Ziel exklusiv anlegen und in genau diese
+        # eigene Datei kopieren – nie eine fremde Datei ersetzen. Wird
+        # der Pfad während des Kopierens ausgetauscht, zeigt er auf eine
+        # fremde Datei: dann nichts löschen, sondern fehlschlagen.
+        fd = os.open(cand, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        try:
+            own = os.fstat(fd)
+            with open(tmp, "rb") as fsrc, os.fdopen(fd, "wb") as fdst:
+                fd = None
+                shutil.copyfileobj(fsrc, fdst, 1024 * 1024)
+            st = os.stat(cand)
+            if (st.st_dev, st.st_ino) != (own.st_dev, own.st_ino):
+                raise OSError(errno.EEXIST, "Ziel wurde während des Kopierens ausgetauscht", cand)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            try:  # nur die eigene, unfertige Reservierung entfernen
+                st = os.stat(cand)
+                if (st.st_dev, st.st_ino) == (own.st_dev, own.st_ino):
+                    os.remove(cand)
+            except OSError:
+                pass
+            raise
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass  # Ziel steht; Temp-Rest räumt cleanup() später ab
 
 
 class Plan:
     """Exportplan. ffmpeg schreibt immer in eine exklusiv reservierte
-    Temp-Datei im Zielordner; erst commit() benennt sie atomar auf den
-    Zielpfad um. So kann eine erst nach der Planung angelegte Datei am
-    Zielpfad nie überschrieben werden – commit() weicht dann auf den
-    nächsten freien nummerierten Namen aus. Nur mit overwrite=True und
-    unveränderter overwrite_identity (siehe file_identity) wird genau
-    die bestätigte Datei ersetzt; ohne Identität gilt overwrite als
-    ausdrückliche Bestätigung für den Zielpfad."""
+    Temp-Datei im Zielordner; erst commit() bringt sie auf den Zielpfad.
+    Ohne bestätigtes Überschreiben weicht commit() einer vorhandenen
+    Datei nummeriert aus und überschreibt nie etwas.
+
+    Bestätigtes Überschreiben (overwrite=True mit overwrite_identity =
+    Identität genau der bestätigten Datei) läuft mit abgesicherter
+    Sicherung: Die Datei am Zielpfad wird per No-Clobber-Rename in eine
+    eindeutige Sicherung (name_sicherung.ext, ggf. nummeriert)
+    verschoben und ihre Identität dort verifiziert. Stimmt sie, kommt
+    der Export No-Clobber an den Zielpfad und die Sicherung bleibt
+    erhalten (self.backup). Stimmt sie nicht – die bestätigte Datei
+    wurde im Race-Fenster durch eine unbekannte ersetzt –, wird die
+    unbekannte Datei verifiziert an den Zielpfad zurückgestellt (oder,
+    falls dort inzwischen wieder etwas liegt, als Sicherung erhalten)
+    und der Export weicht nummeriert aus. Eine unbekannte Datei wird
+    nie gelöscht. Kann das Dateisystem kein No-Clobber-Rename oder ist
+    die Zieldatei gesperrt, bleibt sie unangetastet und der Export
+    weicht nummeriert aus (fail-closed). overwrite=True ohne Identität
+    bestätigt keine konkrete Datei und überschreibt deshalb nichts."""
 
     def __init__(self, out="", overwrite=False, overwrite_identity=None):
         self.analysis = None   # ffmpeg-Argumente der Lautheitsmessung oder None
@@ -442,6 +535,7 @@ class Plan:
         self.out = out         # gewünschter Zielpfad; nach commit() der tatsächliche
         self.overwrite = overwrite
         self.overwrite_identity = overwrite_identity
+        self.backup = None     # Sicherung der verdrängten Datei, falls angelegt
         self._tmp = None       # Temp-Datei des laufenden final()-Laufs
 
     def _reserve_tmp(self):
@@ -454,60 +548,75 @@ class Plan:
         os.close(fd)
         return self._tmp
 
+    def _move_to_backup(self):
+        """Datei am Zielpfad No-Clobber in eine eindeutige Sicherung
+        verschieben und deren Pfad liefern. None, wenn das nicht sicher
+        geht (Datei weg, gesperrt, Dateisystem ohne No-Clobber-Rename) –
+        dann bleibt der Zielpfad unangetastet."""
+        base, ext = os.path.splitext(self.out)
+        for n in range(1, 1000):
+            cand = f"{base}_sicherung{ext}" if n == 1 else f"{base}_sicherung_{n}{ext}"
+            try:
+                _rename_noreplace(self.out, cand)
+                return cand
+            except FileExistsError:
+                continue  # Sicherungsname belegt: nächsten nehmen
+            except OSError:
+                return None
+        return None
+
     def commit(self):
-        """Fertige Temp-Datei ohne Überschreiben auf den Zielpfad bringen.
-        Liefert den tatsächlichen Zielpfad (ggf. nummeriert ausgewichen).
-        Schlägt das Commit fehl, bleibt die Temp-Datei registriert, damit
-        cleanup() sie noch entfernen kann."""
+        """Fertige Temp-Datei an den Zielpfad bringen (siehe Klassen-
+        Docstring). Liefert den tatsächlichen Zielpfad (ggf. nummeriert
+        ausgewichen); self.backup nennt eine erhaltene Sicherung.
+        Schlägt das Commit fehl, bleibt die Temp-Datei registriert,
+        damit cleanup() sie noch entfernen kann."""
         if not self._tmp:
             return self.out
         tmp = self._tmp
-        if self.overwrite and (self.overwrite_identity is None
-                                or file_identity(self.out) == self.overwrite_identity):
-            os.replace(tmp, self.out)  # bei Fehler bleibt _tmp für cleanup()
-            self._tmp = None
-            return self.out
+        # Vorab-Prüfung nur für den Normalfall (schon ersetzte Datei gar
+        # erst nicht anfassen); die Sicherheit kommt aus Sicherung +
+        # Verifikation unten, nicht aus dieser Prüfung.
+        if (self.overwrite and self.overwrite_identity is not None
+                and file_identity(self.out) == self.overwrite_identity):
+            backup = self._move_to_backup()
+            if backup is not None:
+                if file_identity(backup) == self.overwrite_identity:
+                    # Genau die bestätigte Datei verdrängt; Sicherung bleibt.
+                    self.backup = backup
+                    try:
+                        _place_noreplace(tmp, self.out)
+                    except FileExistsError:
+                        pass  # neue unbekannte Datei am Ziel: unten nummeriert ausweichen
+                    except OSError:
+                        pass  # Sicherung erhalten; unten nummeriert versuchen / Fehler melden
+                    else:
+                        self._tmp = None
+                        return self.out
+                else:
+                    # Unbekannte Datei im Race-Fenster verdrängt: verifiziert
+                    # zurückstellen, sonst als Sicherung erhalten – nie löschen.
+                    try:
+                        _rename_noreplace(backup, self.out)
+                    except OSError:
+                        self.backup = backup
         # Kein (mehr) bestätigtes Überschreiben: vorhandener Datei ausweichen.
         base, ext = os.path.splitext(self.out)
         cand, n = self.out, 2
         while True:
             try:
-                os.link(tmp, cand)  # atomar, schlägt fehl statt zu überschreiben
+                _place_noreplace(tmp, cand)
             except FileExistsError:
                 cand = f"{base}_{n}{ext}"
                 n += 1
                 continue
-            except OSError:
-                # Dateisystem ohne Hardlinks (z. B. exFAT): Ziel exklusiv
-                # reservieren und die eigene Reservierung ersetzen.
-                try:
-                    fd = os.open(cand, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                except FileExistsError:
-                    cand = f"{base}_{n}{ext}"
-                    n += 1
-                    continue
-                os.close(fd)
-                try:
-                    os.replace(tmp, cand)
-                except OSError:
-                    try:
-                        os.remove(cand)  # eigene Reservierung nicht liegen lassen
-                    except OSError:
-                        pass
-                    raise  # _tmp bleibt für cleanup() registriert
-                self._tmp = None
-                self.out = cand
-                return cand
-            try:
-                os.remove(tmp)
-                self._tmp = None
-            except OSError:
-                pass  # Ziel steht; Temp-Rest räumt cleanup() später ab
+            self._tmp = None
             self.out = cand
             return cand
 
     def cleanup(self):
-        """Temp-Datei eines abgebrochenen/fehlgeschlagenen Laufs entfernen."""
+        """Temp-Datei eines abgebrochenen/fehlgeschlagenen Laufs entfernen.
+        Eine angelegte Sicherung bleibt bewusst erhalten."""
         if self._tmp:
             try:
                 os.remove(self._tmp)
@@ -637,8 +746,9 @@ def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, 
     """tmpdir=None: nur planen/beschreiben, keine Dateien schreiben. clips: KI-Ausschnitte (plugins.AiClip).
     inserts: Bibliotheks-Clips (library.Insert), die in die Timeline geschnitten werden.
     overwrite=True nur, wenn der Nutzer das Überschreiben von out bestätigt hat
-    (mit overwrite_identity = file_identity(out) zum Bestätigungszeitpunkt);
-    sonst weicht Plan.commit() einer vorhandenen Datei nummeriert aus."""
+    (mit overwrite_identity = file_identity(out) vor der Bestätigungs-Rückfrage);
+    Plan.commit() sichert die verdrängte Datei dann als _sicherung, sonst
+    weicht es einer vorhandenen Datei nummeriert aus und überschreibt nichts."""
     dur = info["dur"]
     removed = removed_intervals(marks, dur)
     keep = keep_intervals(marks, dur)

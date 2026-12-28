@@ -1562,12 +1562,18 @@ class MainWindow(QMainWindow):
         if os.path.normcase(os.path.abspath(out)) == os.path.normcase(os.path.abspath(self.path)):
             QMessageBox.warning(self, APP, "Bitte einen anderen Dateinamen als das Original wählen.")
             return
+        # Identität vor der Rückfrage festhalten und danach NICHT neu
+        # einlesen: Wird die Datei ersetzt, während die Rückfrage offen
+        # ist, gilt die Bestätigung nur für die vorherige Datei –
+        # commit() stellt die unbekannte neue Datei dann wieder her
+        # bzw. erhält sie und weicht nummeriert aus (Dialog-Race).
         identity = media.file_identity(out)
         if identity is not None:
-            r = QMessageBox.question(self, APP, f"Die Datei existiert bereits:\n{out}\n\nÜberschreiben?")
+            r = QMessageBox.question(self, APP, f"Die Datei existiert bereits:\n{out}\n\n"
+                                                "Überschreiben? Die bisherige Datei bleibt als "
+                                                "Sicherung (_sicherung) erhalten.")
             if r != QMessageBox.Yes:
                 return
-            identity = media.file_identity(out)  # Stand zum Bestätigungszeitpunkt
         clips = self.ai_clips()
         try:
             plan = self.current_plan(out, self.tmpdir(), clips, overwrite=identity is not None,
@@ -1586,19 +1592,22 @@ class MainWindow(QMainWindow):
                 actual = plan.commit()
             except OSError as e:
                 plan.cleanup()
-                QMessageBox.warning(self, APP, f"Die Datei konnte nicht gespeichert werden.\n\n{e}")
+                note = f"\n\nDie bisherige Datei ist als Sicherung erhalten:\n{plan.backup}" if plan.backup else ""
+                QMessageBox.warning(self, APP, f"Die Datei konnte nicht gespeichert werden.\n\n{e}{note}")
                 return
-            self.export_done(actual)
+            self.export_done(actual, plan.backup)
 
         self.run_steps(steps, done, plan.cleanup)
 
-    def export_done(self, out):
+    def export_done(self, out, backup=None):
         self.status(f"Gespeichert: {out}")
         try:
             a, b = os.path.getsize(self.path), os.path.getsize(out)
             size = f"{megabytes(b)} (Original {megabytes(a)})"
         except OSError:
             size = ""
+        if backup:
+            size += f"\nBisherige Datei als Sicherung erhalten:\n{backup}"
         box = QMessageBox(QMessageBox.Information, APP, "Export fertig.", parent=self)
         box.setInformativeText(f"{out}\n{size}")
         b_show = box.addButton("Im Ordner zeigen", QMessageBox.ActionRole)
