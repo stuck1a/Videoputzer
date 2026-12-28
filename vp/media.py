@@ -459,46 +459,40 @@ def _rename_noreplace(src, dst):
 def _place_noreplace(tmp, cand):
     """Eigene Temp-Datei ohne Überschreiben an cand bringen.
     FileExistsError, wenn cand (inzwischen) existiert; andere OSError
-    lassen tmp registriert, damit cleanup() sie entfernen kann."""
+    lassen tmp registriert, damit cleanup() sie entfernen kann.
+    Liefert True, wenn tmp verbraucht/entfernt ist, und False, wenn
+    nach erfolgreichem Hardlink ein eigener Temp-Rest übrig bleibt –
+    der Aufrufer muss tmp dann für cleanup() registriert lassen.
+    Geht weder No-Clobber-Rename noch Hardlink, wird sauber mit
+    OSError abgebrochen statt per Kopie zu platzieren: Eine Kopie in
+    eine exklusiv angelegte Datei ließe sich im Fehlerfall nur per
+    Check-then-Delete aufräumen, was eine im Race-Fenster
+    ausgetauschte fremde Datei löschen könnte (fail-closed)."""
     try:
         _rename_noreplace(tmp, cand)
-        return
+        return True
     except FileExistsError:
         raise
     except OSError:
-        pass  # Dateisystem ohne No-Clobber-Rename (z. B. exFAT): weiter unten
+        pass  # Dateisystem ohne No-Clobber-Rename (z. B. exFAT): Hardlink versuchen
     try:
         os.link(tmp, cand)  # atomar, schlägt fehl statt zu überschreiben
     except FileExistsError:
         raise
-    except OSError:
-        # Auch keine Hardlinks: Ziel exklusiv anlegen und in genau diese
-        # eigene Datei kopieren – nie eine fremde Datei ersetzen. Wird
-        # der Pfad während des Kopierens ausgetauscht, zeigt er auf eine
-        # fremde Datei: dann nichts löschen, sondern fehlschlagen.
-        fd = os.open(cand, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-        try:
-            own = os.fstat(fd)
-            with open(tmp, "rb") as fsrc, os.fdopen(fd, "wb") as fdst:
-                fd = None
-                shutil.copyfileobj(fsrc, fdst, 1024 * 1024)
-            st = os.stat(cand)
-            if (st.st_dev, st.st_ino) != (own.st_dev, own.st_ino):
-                raise OSError(errno.EEXIST, "Ziel wurde während des Kopierens ausgetauscht", cand)
-        except BaseException:
-            if fd is not None:
-                os.close(fd)
-            try:  # nur die eigene, unfertige Reservierung entfernen
-                st = os.stat(cand)
-                if (st.st_dev, st.st_ino) == (own.st_dev, own.st_ino):
-                    os.remove(cand)
-            except OSError:
-                pass
-            raise
+    except OSError as e:
+        raise OSError(
+            e.errno or errno.EPERM,
+            "Die Datei kann auf diesem Dateisystem nicht sicher ohne "
+            "Überschreiben angelegt werden (weder No-Clobber-Rename noch "
+            "Hardlink möglich); der Export wurde abgebrochen, vorhandene "
+            "Dateien bleiben unangetastet",
+            cand,
+        ) from e
     try:
         os.remove(tmp)
+        return True
     except OSError:
-        pass  # Ziel steht; Temp-Rest räumt cleanup() später ab
+        return False  # Ziel steht; Temp-Rest bleibt für cleanup() registriert
 
 
 class Plan:
@@ -520,7 +514,8 @@ class Plan:
     und der Export weicht nummeriert aus. Eine unbekannte Datei wird
     nie gelöscht. Kann das Dateisystem kein No-Clobber-Rename oder ist
     die Zieldatei gesperrt, bleibt sie unangetastet und der Export
-    weicht nummeriert aus (fail-closed). overwrite=True ohne Identität
+    weicht nummeriert aus; geht auch kein Hardlink, bricht commit()
+    mit OSError ab statt zu kopieren (fail-closed). overwrite=True ohne Identität
     bestätigt keine konkrete Datei und überschreibt deshalb nichts."""
 
     def __init__(self, out="", overwrite=False, overwrite_identity=None):
@@ -585,13 +580,15 @@ class Plan:
                     # Genau die bestätigte Datei verdrängt; Sicherung bleibt.
                     self.backup = backup
                     try:
-                        _place_noreplace(tmp, self.out)
+                        placed = _place_noreplace(tmp, self.out)
                     except FileExistsError:
                         pass  # neue unbekannte Datei am Ziel: unten nummeriert ausweichen
                     except OSError:
                         pass  # Sicherung erhalten; unten nummeriert versuchen / Fehler melden
                     else:
-                        self._tmp = None
+                        if placed:
+                            self._tmp = None
+                        # sonst: eigener Temp-Rest bleibt für cleanup() registriert
                         return self.out
                 else:
                     # Unbekannte Datei im Race-Fenster verdrängt: verifiziert
@@ -605,12 +602,14 @@ class Plan:
         cand, n = self.out, 2
         while True:
             try:
-                _place_noreplace(tmp, cand)
+                placed = _place_noreplace(tmp, cand)
             except FileExistsError:
                 cand = f"{base}_{n}{ext}"
                 n += 1
                 continue
-            self._tmp = None
+            if placed:
+                self._tmp = None
+            # sonst: eigener Temp-Rest bleibt für cleanup() registriert
             self.out = cand
             return cand
 

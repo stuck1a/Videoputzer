@@ -557,14 +557,13 @@ check("commit_race_fenster", test_commit_race_window)
 
 
 def test_commit_unsupported_fs():
-    """Dateisystem ohne No-Clobber-Rename (und ohne Hardlinks): Ziel
-    bleibt unangetastet, Export weicht nummeriert aus (fail-closed),
-    Platzierung per exklusiver Kopie statt Ersetzen."""
+    """Dateisystem ohne No-Clobber-Rename und ohne Hardlinks: sauberer
+    Abbruch mit OSError statt O_EXCL-Kopie (deren Fehler-Cleanup nur
+    per Check-then-Delete ginge und eine ausgetauschte fremde Datei
+    löschen könnte). Vorhandene Datei bleibt unangetastet, es entsteht
+    keine Kopie/Nummerierung, die Temp-Datei bleibt für cleanup()
+    registriert."""
     import errno as errno_mod
-    out = fresh("feat_commit_unsupported.mp4")
-    _write(out, b"ALT")
-    plan = _plan_with_tmp(out, b"NEU", overwrite=True,
-                          overwrite_identity=media.file_identity(out))
     real_rename, real_link = media._rename_noreplace, os.link
 
     def no_rename(src, dst):
@@ -573,18 +572,109 @@ def test_commit_unsupported_fs():
     def no_link(src, dst):
         raise OSError(errno_mod.EPERM, "simuliert: keine Hardlinks")
 
+    # Bestätigtes Überschreiben, aber keine Sicherung möglich
+    out = fresh("feat_commit_unsupported.mp4")
+    _write(out, b"ALT")
+    plan = _plan_with_tmp(out, b"NEU", overwrite=True,
+                          overwrite_identity=media.file_identity(out))
+    tmp = plan._tmp
     media._rename_noreplace, os.link = no_rename, no_link
     try:
-        actual = plan.commit()
+        try:
+            plan.commit()
+            raise AssertionError("commit hätte OSError werfen müssen")
+        except OSError as e:
+            assert "nicht sicher ohne Überschreiben" in str(e), e
     finally:
         media._rename_noreplace, os.link = real_rename, real_link
-    assert _read(out) == b"ALT", "Ziel trotz fehlender Sicherung überschrieben"
-    assert actual == out.replace(".mp4", "_2.mp4") and _read(actual) == b"NEU", actual
+    assert _read(out) == b"ALT", "Ziel trotz fehlender Sicherung überschrieben/gelöscht"
+    assert not os.path.exists(out.replace(".mp4", "_2.mp4")), "Kopie/Nummerierung angelegt"
     assert plan.backup is None
-    return "ohne No-Clobber-Rename/Hardlinks: Ziel intakt, Export nummeriert per Kopie"
+    assert plan._tmp == tmp and os.path.exists(tmp), "Temp nicht für cleanup registriert"
+    plan.cleanup()
+    assert not os.path.exists(tmp), "cleanup hat Temp-Datei nicht entfernt"
+    # Freier Zielpfad: ebenfalls Abbruch, keine Datei angelegt
+    out2 = fresh("feat_commit_unsupported_frei.mp4")
+    plan = _plan_with_tmp(out2, b"NEU")
+    tmp = plan._tmp
+    media._rename_noreplace, os.link = no_rename, no_link
+    try:
+        try:
+            plan.commit()
+            raise AssertionError("commit hätte OSError werfen müssen")
+        except OSError:
+            pass
+    finally:
+        media._rename_noreplace, os.link = real_rename, real_link
+    assert not os.path.exists(out2), "trotz Abbruch Datei am Ziel angelegt"
+    assert plan._tmp == tmp and os.path.exists(tmp)
+    plan.cleanup()
+    assert not os.path.exists(tmp)
+    return "ohne No-Clobber-Rename/Hardlinks: OSError-Abbruch, Ziel intakt, keine Kopie"
 
 
 check("commit_unsupported_fs", test_commit_unsupported_fs)
+
+
+def test_commit_link_temp_leftover():
+    """Erfolgreicher Hardlink, aber das Entfernen der Temp-Datei schlägt
+    fehl: Der eigene Temp-Rest bleibt für cleanup() registriert
+    (plan._tmp), statt vergessen zu werden – auf dem nummerierten Weg
+    wie auf dem bestätigten Überschreib-Weg mit Sicherung."""
+    import errno as errno_mod
+    real_rename, real_remove = media._rename_noreplace, os.remove
+
+    def no_rename(src, dst):
+        raise OSError(errno_mod.ENOSYS, "simuliert: kein renameat2")
+
+    def remove_except(tmp):
+        def wrapper(path, *args, **kw):
+            if path == tmp:
+                raise PermissionError("simuliert: Temp-Rest nicht entfernbar")
+            return real_remove(path, *args, **kw)
+        return wrapper
+
+    # Freier Zielpfad, Platzierung per Hardlink
+    out = fresh("feat_commit_link_rest.mp4")
+    plan = _plan_with_tmp(out, b"NEU")
+    tmp = plan._tmp
+    media._rename_noreplace, os.remove = no_rename, remove_except(tmp)
+    try:
+        actual = plan.commit()
+    finally:
+        media._rename_noreplace, os.remove = real_rename, real_remove
+    assert actual == out and _read(out) == b"NEU", actual
+    assert plan._tmp == tmp and os.path.exists(tmp), "Temp-Rest nicht registriert"
+    plan.cleanup()
+    assert not os.path.exists(tmp) and _read(out) == b"NEU"
+    # Bestätigtes Überschreiben: Sicherung per Rename, Platzierung per
+    # Hardlink (Rename nur für die Temp-Datei verweigert)
+    out = fresh("feat_commit_link_rest_overwrite.mp4")
+    _write(out, b"ALT")
+    plan = _plan_with_tmp(out, b"NEUER", overwrite=True,
+                          overwrite_identity=media.file_identity(out))
+    tmp = plan._tmp
+
+    def rename_except_tmp(src, dst):
+        if src == tmp:
+            raise OSError(errno_mod.ENOSYS, "simuliert: kein renameat2")
+        return real_rename(src, dst)
+
+    media._rename_noreplace, os.remove = rename_except_tmp, remove_except(tmp)
+    try:
+        actual = plan.commit()
+    finally:
+        media._rename_noreplace, os.remove = real_rename, real_remove
+    assert actual == out and _read(out) == b"NEUER", actual
+    assert plan.backup and _read(plan.backup) == b"ALT", plan.backup
+    assert plan._tmp == tmp and os.path.exists(tmp), "Temp-Rest nicht registriert"
+    plan.cleanup()
+    assert not os.path.exists(tmp)
+    assert _read(out) == b"NEUER" and _read(plan.backup) == b"ALT"
+    return "Hardlink-Temp-Rest bleibt registriert, cleanup entfernt ihn, Ziel/Sicherung intakt"
+
+
+check("commit_link_temp_rest", test_commit_link_temp_leftover)
 
 
 def test_batch_commit_race():
