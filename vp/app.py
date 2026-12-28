@@ -1415,12 +1415,13 @@ class MainWindow(QMainWindow):
         self.btn_redo.setToolTip(f"Wiederholen: {self.history[self.hidx + 1][0]} (Strg+Y)" if can_redo
                                  else "Wiederholen (Strg+Y)")
 
-    def current_plan(self, out=None, tmpdir=None, clips=None, overwrite=False):
+    def current_plan(self, out=None, tmpdir=None, clips=None, overwrite=False, overwrite_identity=None):
         return media.plan_export(self.path, out or self.path, self.info, self.marks, self.default_method(),
                                  self.loud.currentData() if self.chk_loud.isChecked() else None,
                                  self.scale(), self.kfs, self.chk_exact.isChecked(), tmpdir=tmpdir,
                                  clips=self.ai_clips() if clips is None else clips,
-                                 inserts=self.resolved_inserts(), overwrite=overwrite)
+                                 inserts=self.resolved_inserts(), overwrite=overwrite,
+                                 overwrite_identity=overwrite_identity)
 
     def update_result(self):
         r = self.res
@@ -1548,19 +1549,29 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP, str(e))
             return
         base, ext = os.path.splitext(self.path)
+        # Ohne Dialog-eigene Überschreib-Bestätigung: Die Bestätigung holen
+        # wir selbst ein und merken uns die Identität genau dieser Datei.
+        # Aus bloßer Existenz nach dem Dialog darf kein Überschreiben
+        # abgeleitet werden – eine erst während/nach dem Dialog angelegte
+        # Datei wäre sonst ohne Bestätigung verloren (SaveDialog-Race).
         out, _ = QFileDialog.getSaveFileName(self, "Bereinigtes Video speichern", base + "_bereinigt" + ext,
-                                             f"Video (*{ext});;Alle Dateien (*)")
+                                             f"Video (*{ext});;Alle Dateien (*)",
+                                             options=QFileDialog.Option.DontConfirmOverwrite)
         if not out:
             return
         if os.path.normcase(os.path.abspath(out)) == os.path.normcase(os.path.abspath(self.path)):
             QMessageBox.warning(self, APP, "Bitte einen anderen Dateinamen als das Original wählen.")
             return
+        identity = media.file_identity(out)
+        if identity is not None:
+            r = QMessageBox.question(self, APP, f"Die Datei existiert bereits:\n{out}\n\nÜberschreiben?")
+            if r != QMessageBox.Yes:
+                return
+            identity = media.file_identity(out)  # Stand zum Bestätigungszeitpunkt
         clips = self.ai_clips()
         try:
-            # Existiert die Datei schon, hat der Speichern-Dialog das
-            # Überschreiben bestätigt; sonst darf eine spät angelegte
-            # Datei am Zielpfad nicht überschrieben werden (commit weicht aus).
-            plan = self.current_plan(out, self.tmpdir(), clips, overwrite=os.path.exists(out))
+            plan = self.current_plan(out, self.tmpdir(), clips, overwrite=identity is not None,
+                                     overwrite_identity=identity)
             steps = self.ai_steps(clips)
         except (ValueError, OSError) as e:
             QMessageBox.information(self, APP, str(e))

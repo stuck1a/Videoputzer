@@ -100,6 +100,12 @@ short_audio_clip = make("feat_clip_short_audio.mp4",
                         ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4",
                          "-f", "lavfi", "-i", "sine=frequency=880:duration=1",
                          "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+# Wie short_audio_clip, aber MKV: ffprobe liefert dort keine Audio-Dauer
+# (adur=0), obwohl die Tonspur nach 1 s endet (Review-Finding)
+short_audio_mkv = make("feat_clip_short_audio.mkv",
+                       ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4",
+                        "-f", "lavfi", "-i", "sine=frequency=880:duration=1",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
 # Dasselbe Overlay zweimal: 3-7 s und 12-16 s (schnellerer Pan, damit der
 # Hintergrund an beiden Stellen ausreichend bewegt ist)
 overlay_twice = make("feat_overlay_twice.mp4",
@@ -384,6 +390,100 @@ def test_batch_dialog():
 
 
 check("batch_dialog_bericht_abbruch", test_batch_dialog)
+
+
+def test_insert_unknown_adur():
+    """Insert hinter Ton-Ende bei unbekannter Audio-Dauer (adur=0, MKV):
+    kein ffmpeg-Abbruch, Segment wird Stille; vorhandener Ton bleibt."""
+    info, cinfo = media.probe(quiet), media.probe(short_audio_mkv)
+    cinfo["adur"] = 0.0  # unbekannt, wie ffprobe es bei MKV liefert
+    ins = [Insert(LibraryClip(1, short_audio_mkv, 2.0, 4.0, at=2.0), cinfo)]
+    plan = media.plan_export(quiet, fresh("feat_adur0_late.mp4"), info, [],
+                             "delogo", -16, (1.0, 1.0), None, exact=False, inserts=ins)
+    out = run_plan(plan)  # inkl. Lautheits-Analyse über denselben Graphen
+    assert abs(stream_dur(out, "audio") - 8.0) < 0.4, stream_dur(out, "audio")
+    # Bereich mit Ton (0-2 s, Ton endet bei 1 s): Ton muss erhalten bleiben
+    ins = [Insert(LibraryClip(2, short_audio_mkv, 0.0, 2.0, at=2.0), cinfo)]
+    plan = media.plan_export(quiet, fresh("feat_adur0_early.mp4"), info, [],
+                             "delogo", None, (1.0, 1.0), None, exact=False, inserts=ins)
+    out = run_plan(plan)
+    r = subprocess.run([media.FFMPEG, "-hide_banner", "-i", out, "-af",
+                        "atrim=start=2:end=3,volumedetect", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    mean = [l for l in r.stderr.splitlines() if "mean_volume" in l]
+    assert mean and float(mean[0].split("mean_volume:")[1].split()[0]) > -50, mean
+    return "adur=0 + Insert hinter Ton-Ende -> 8s Stille-Segment; Ton davor erhalten"
+
+
+check("insert_adur_unbekannt", test_insert_unknown_adur)
+
+
+def test_commit_overwrite_identity():
+    """Nur die bestätigte Datei (Identität) wird ersetzt; eine danach
+    angelegte/ersetzte Datei am Zielpfad bleibt stehen (SaveDialog-Race)."""
+    out = fresh("feat_commit_identity.mp4")
+    with open(out, "wb") as f:
+        f.write(b"ALT")
+    identity = media.file_identity(out)
+    assert identity is not None
+    # Bestätigte, unveränderte Datei wird überschrieben
+    plan = media.Plan(out, overwrite=True, overwrite_identity=identity)
+    with open(plan._reserve_tmp(), "wb") as f:
+        f.write(b"NEU")
+    assert plan.commit() == out
+    with open(out, "rb") as f:
+        assert f.read() == b"NEU"
+    # Datei wird nach der Bestätigung ersetzt (Sentinel): nicht überschreiben
+    identity = media.file_identity(out)
+    plan = media.Plan(out, overwrite=True, overwrite_identity=identity)
+    with open(plan._reserve_tmp(), "wb") as f:
+        f.write(b"EXPORT")
+    with open(out, "wb") as f:
+        f.write(b"SENTINEL-nicht-ueberschreiben")
+    actual = plan.commit()
+    with open(out, "rb") as f:
+        assert f.read() == b"SENTINEL-nicht-ueberschreiben", "Sentinel überschrieben"
+    assert actual != out and actual.endswith("_2.mp4"), actual
+    with open(actual, "rb") as f:
+        assert f.read() == b"EXPORT"
+    return "bestätigte Datei ersetzt; ersetzter Sentinel intakt, Ausgabe wich auf _2 aus"
+
+
+check("commit_overwrite_identitaet", test_commit_overwrite_identity)
+
+
+def test_commit_failure_cleanup():
+    """PermissionError beim Replace: Temp bleibt registriert, cleanup räumt ab."""
+    out = fresh("feat_commit_fail.mp4")
+    with open(out, "wb") as f:
+        f.write(b"ALT")
+    plan = media.Plan(out, overwrite=True, overwrite_identity=media.file_identity(out))
+    tmp = plan._reserve_tmp()
+    with open(tmp, "wb") as f:
+        f.write(b"NEU")
+    real_replace = os.replace
+
+    def denied(src, dst):
+        raise PermissionError("simuliert")
+
+    os.replace = denied
+    try:
+        try:
+            plan.commit()
+            raise AssertionError("commit hätte PermissionError werfen müssen")
+        except PermissionError:
+            pass
+    finally:
+        os.replace = real_replace
+    assert os.path.exists(tmp), "Temp-Datei schon weg"
+    plan.cleanup()
+    assert not os.path.exists(tmp), "cleanup hat Temp-Datei nicht entfernt"
+    with open(out, "rb") as f:
+        assert f.read() == b"ALT"
+    return "Replace-PermissionError -> cleanup entfernt Temp, Ziel unverändert"
+
+
+check("commit_fehler_cleanup", test_commit_failure_cleanup)
 
 
 print("\nFehler:", fails)

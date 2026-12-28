@@ -408,15 +408,29 @@ def parse_loudnorm(stderr):
 
 # --------------------------------------------------------------------------- Exportplan
 
+def file_identity(path):
+    """Identität einer vorhandenen Datei (Gerät, Inode, Größe, mtime)
+    oder None. Damit lässt sich prüfen, ob am Zielpfad noch genau die
+    Datei liegt, deren Überschreiben der Nutzer bestätigt hat – eine
+    erst danach angelegte oder ersetzte Datei hat eine andere Identität."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 class Plan:
     """Exportplan. ffmpeg schreibt immer in eine exklusiv reservierte
     Temp-Datei im Zielordner; erst commit() benennt sie atomar auf den
     Zielpfad um. So kann eine erst nach der Planung angelegte Datei am
     Zielpfad nie überschrieben werden – commit() weicht dann auf den
-    nächsten freien nummerierten Namen aus (außer overwrite=True, wenn
-    der Nutzer das Überschreiben genau dieser Datei bestätigt hat)."""
+    nächsten freien nummerierten Namen aus. Nur mit overwrite=True und
+    unveränderter overwrite_identity (siehe file_identity) wird genau
+    die bestätigte Datei ersetzt; ohne Identität gilt overwrite als
+    ausdrückliche Bestätigung für den Zielpfad."""
 
-    def __init__(self, out="", overwrite=False):
+    def __init__(self, out="", overwrite=False, overwrite_identity=None):
         self.analysis = None   # ffmpeg-Argumente der Lautheitsmessung oder None
         self.final = None      # fn(messwerte) -> ffmpeg-Argumente (schreibt in die Temp-Datei)
         self.total = 0.0       # Dauer des Ergebnisses
@@ -427,6 +441,7 @@ class Plan:
         self.size = 0          # geschätzte Dateigröße in Byte
         self.out = out         # gewünschter Zielpfad; nach commit() der tatsächliche
         self.overwrite = overwrite
+        self.overwrite_identity = overwrite_identity
         self._tmp = None       # Temp-Datei des laufenden final()-Laufs
 
     def _reserve_tmp(self):
@@ -441,13 +456,18 @@ class Plan:
 
     def commit(self):
         """Fertige Temp-Datei ohne Überschreiben auf den Zielpfad bringen.
-        Liefert den tatsächlichen Zielpfad (ggf. nummeriert ausgewichen)."""
+        Liefert den tatsächlichen Zielpfad (ggf. nummeriert ausgewichen).
+        Schlägt das Commit fehl, bleibt die Temp-Datei registriert, damit
+        cleanup() sie noch entfernen kann."""
         if not self._tmp:
             return self.out
-        tmp, self._tmp = self._tmp, None
-        if self.overwrite:
-            os.replace(tmp, self.out)
+        tmp = self._tmp
+        if self.overwrite and (self.overwrite_identity is None
+                                or file_identity(self.out) == self.overwrite_identity):
+            os.replace(tmp, self.out)  # bei Fehler bleibt _tmp für cleanup()
+            self._tmp = None
             return self.out
+        # Kein (mehr) bestätigtes Überschreiben: vorhandener Datei ausweichen.
         base, ext = os.path.splitext(self.out)
         cand, n = self.out, 2
         while True:
@@ -470,11 +490,19 @@ class Plan:
                 try:
                     os.replace(tmp, cand)
                 except OSError:
-                    os.remove(cand)  # eigene Reservierung nicht liegen lassen
-                    raise
+                    try:
+                        os.remove(cand)  # eigene Reservierung nicht liegen lassen
+                    except OSError:
+                        pass
+                    raise  # _tmp bleibt für cleanup() registriert
+                self._tmp = None
                 self.out = cand
                 return cand
-            os.remove(tmp)
+            try:
+                os.remove(tmp)
+                self._tmp = None
+            except OSError:
+                pass  # Ziel steht; Temp-Rest räumt cleanup() später ab
             self.out = cand
             return cand
 
@@ -571,16 +599,22 @@ def _segment_graph(info, marks, scale, segments, vlabel, insert_index, with_vide
                     f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1,format={pix}[vseg{n}]")
                 vlabels.append(f"vseg{n}")
             if info["audio"]:
-                # Tonspur schon vor dem Insert-Bereich zu Ende: wie ohne Ton
-                # behandeln (leere Spur ließe sich nicht padden).
-                adur = ins.info.get("adur") or ins.info["dur"]
-                if ins.info["audio"] and ins.start < adur - 0.01:
-                    # Clip-Ton auf die Clip-Dauer padden/trimmen: eine kürzere
-                    # Tonspur darf die folgenden Segmente nicht verschieben.
+                if ins.info["audio"]:
+                    # Clip-Ton über eine Stille-Basis in Clip-Länge mischen:
+                    # Endet die Tonspur vor dem Insert-Bereich (oder ist ihre
+                    # Dauer unbekannt, adur=0 z. B. bei MKV), liefert atrim
+                    # keine Frames – apad allein ließe ffmpeg dann mit
+                    # „Invalid data“ abbrechen, die Stille-Basis trägt das
+                    # Segment. Vorhandener Ton bleibt unverändert erhalten.
+                    aparts.append(f"anullsrc=channel_layout={layout}:sample_rate={sr},"
+                                  f"atrim=0:{ins.duration:.3f},asetpts=PTS-STARTPTS[sil{n}]")
                     aparts.append(f"[{idx}:a:0]atrim=start={ins.start:.3f}:end={ins.end:.3f},"
-                                  f"asetpts=PTS-STARTPTS,apad,atrim=0:{ins.duration:.3f},"
                                   f"asetpts=PTS-STARTPTS,aresample={sr},"
-                                  f"aformat=sample_fmts=fltp:channel_layouts={layout}[aseg{n}]")
+                                  f"aformat=sample_fmts=fltp:channel_layouts={layout}[clip{n}]")
+                    aparts.append(f"[sil{n}][clip{n}]amix=inputs=2:duration=first"
+                                  f":dropout_transition=0:normalize=0,"
+                                  f"atrim=0:{ins.duration:.3f},asetpts=PTS-STARTPTS,"
+                                  f"aresample={sr},aformat=sample_fmts=fltp:channel_layouts={layout}[aseg{n}]")
                 else:  # Clip ohne Ton: Stille in Clip-Länge, damit die Spur durchläuft
                     aparts.append(f"anullsrc=channel_layout={layout}:sample_rate={sr},"
                                   f"atrim=0:{ins.duration:.3f},asetpts=PTS-STARTPTS[aseg{n}]")
@@ -599,10 +633,11 @@ def _segment_graph(info, marks, scale, segments, vlabel, insert_index, with_vide
 
 
 def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, tmpdir=None, clips=None,
-                inserts=None, overwrite=False):
+                inserts=None, overwrite=False, overwrite_identity=None):
     """tmpdir=None: nur planen/beschreiben, keine Dateien schreiben. clips: KI-Ausschnitte (plugins.AiClip).
     inserts: Bibliotheks-Clips (library.Insert), die in die Timeline geschnitten werden.
-    overwrite=True nur, wenn der Nutzer das Überschreiben von out bestätigt hat;
+    overwrite=True nur, wenn der Nutzer das Überschreiben von out bestätigt hat
+    (mit overwrite_identity = file_identity(out) zum Bestätigungszeitpunkt);
     sonst weicht Plan.commit() einer vorhandenen Datei nummeriert aus."""
     dur = info["dur"]
     removed = removed_intervals(marks, dur)
@@ -616,7 +651,7 @@ def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, 
     loud = has_audio and loud_target is not None
     if not cutting and not has_vfx and not loud and not inserts:
         raise ValueError("Es ist noch nichts markiert.")
-    plan = Plan(out, overwrite=overwrite)
+    plan = Plan(out, overwrite=overwrite, overwrite_identity=overwrite_identity)
     plan.reencode = has_vfx or (cutting and exact) or bool(inserts)
     ext = os.path.splitext(out)[1].lower()
     tail = ["-map_metadata", "0"]
