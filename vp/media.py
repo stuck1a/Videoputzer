@@ -434,21 +434,92 @@ def _ai_inputs(clips, first):
     return args, ai
 
 
-def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, tmpdir=None, clips=None):
-    """tmpdir=None: nur planen/beschreiben, keine Dateien schreiben. clips: KI-Ausschnitte (plugins.AiClip)."""
+def _insert_segments(keep, inserts):
+    """Segmentfolge Hauptvideo/Bibliotheks-Clips (siehe vp.library.build_timeline)."""
+    from .library import build_timeline
+    return build_timeline(keep, inserts)
+
+
+def _segment_graph(info, marks, scale, segments, vlabel, insert_index, with_video=True):
+    """Filtergraph für die Segmentfolge: Clips auf Format/FPS des Hauptvideos
+    normalisieren (scale/pad/fps) und alles per concat aneinanderhängen.
+    insert_index: id(Insert) -> ffmpeg-Eingangsindex. Liefert (vparts, vlabel, aparts, alabel)."""
+    crop = active_crop(marks, info, scale)
+    tw, th = (crop[2], crop[3]) if crop else (info["w"] & ~1, info["h"] & ~1)
+    fps = info["fps"]
+    pix = info["pix_fmt"] if info["pix_fmt"] in ("yuv420p", "yuv422p", "yuv444p", "nv12") else "yuv420p"
+    sr = out_sample_rate(info)
+    layout = "mono" if info["ach"] == 1 else "stereo"
+    mains = [s for s in segments if s[0] == "main"]
+    vparts, aparts, vlabels, alabels = [], [], [], []
+    if with_video and len(mains) > 1:
+        vparts.append(f"[{vlabel}]split={len(mains)}" + "".join(f"[ms{i}]" for i in range(len(mains))))
+    if info["audio"] and len(mains) > 1:
+        aparts.append(f"[0:a:0]asplit={len(mains)}" + "".join(f"[as{i}]" for i in range(len(mains))))
+    mi = 0
+    for n, seg in enumerate(segments):
+        if seg[0] == "main":
+            _, a, b = seg
+            src = f"ms{mi}" if len(mains) > 1 else vlabel
+            if with_video:
+                vparts.append(f"[{src}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS,"
+                              f"fps={fps:.6f},setsar=1,format={pix}[vseg{n}]")
+                vlabels.append(f"vseg{n}")
+            if info["audio"]:
+                asrc = f"as{mi}" if len(mains) > 1 else "0:a:0"
+                aparts.append(f"[{asrc}]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS,"
+                              f"aresample={sr},aformat=sample_fmts=fltp:channel_layouts={layout}[aseg{n}]")
+                alabels.append(f"aseg{n}")
+            mi += 1
+        else:
+            ins = seg[1]
+            idx = insert_index[id(ins)]
+            if with_video:
+                vparts.append(
+                    f"[{idx}:v:0]trim=start={ins.start:.3f}:end={ins.end:.3f},setpts=PTS-STARTPTS,"
+                    f"fps={fps:.6f},scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+                    f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1,format={pix}[vseg{n}]")
+                vlabels.append(f"vseg{n}")
+            if info["audio"]:
+                if ins.info["audio"]:
+                    aparts.append(f"[{idx}:a:0]atrim=start={ins.start:.3f}:end={ins.end:.3f},"
+                                  f"asetpts=PTS-STARTPTS,aresample={sr},"
+                                  f"aformat=sample_fmts=fltp:channel_layouts={layout}[aseg{n}]")
+                else:  # Clip ohne Ton: Stille in Clip-Länge, damit die Spur durchläuft
+                    aparts.append(f"anullsrc=channel_layout={layout}:sample_rate={sr},"
+                                  f"atrim=0:{ins.duration:.3f},asetpts=PTS-STARTPTS[aseg{n}]")
+                alabels.append(f"aseg{n}")
+    if with_video:
+        if len(vlabels) == 1:
+            vparts.append(f"[{vlabels[0]}]null[vcat]")
+        else:
+            vparts.append("".join(f"[{v}]" for v in vlabels) + f"concat=n={len(vlabels)}:v=1:a=0[vcat]")
+    if info["audio"]:
+        if len(alabels) == 1:
+            aparts.append(f"[{alabels[0]}]anull[acat]")
+        else:
+            aparts.append("".join(f"[{a}]" for a in alabels) + f"concat=n={len(alabels)}:v=0:a=1[acat]")
+    return vparts, "vcat", aparts, "acat"
+
+
+def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, tmpdir=None, clips=None,
+                inserts=None):
+    """tmpdir=None: nur planen/beschreiben, keine Dateien schreiben. clips: KI-Ausschnitte (plugins.AiClip).
+    inserts: Bibliotheks-Clips (library.Insert), die in die Timeline geschnitten werden."""
     dur = info["dur"]
     removed = removed_intervals(marks, dur)
     keep = keep_intervals(marks, dur)
     if not keep:
         raise ValueError("Es würde nichts vom Video übrig bleiben.")
+    inserts = [i for i in (inserts or []) if i.at is not None and i.duration > 0.04]
     cutting = bool(removed)
     has_vfx = any(m.kind == "region" and m.rect for m in marks) or active_crop(marks, info, scale) is not None
     has_audio = info["audio"]
     loud = has_audio and loud_target is not None
-    if not cutting and not has_vfx and not loud:
+    if not cutting and not has_vfx and not loud and not inserts:
         raise ValueError("Es ist noch nichts markiert.")
     plan = Plan()
-    plan.reencode = has_vfx or (cutting and exact)
+    plan.reencode = has_vfx or (cutting and exact) or bool(inserts)
     ext = os.path.splitext(out)[1].lower()
     tail = ["-map_metadata", "0"]
     if ext in (".mp4", ".m4v", ".mov"):
@@ -502,23 +573,45 @@ def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, 
 
     ai_args, ai = _ai_inputs(clips, 1)
     vparts, vlabel = video_filters("0:v:0", info, marks, method, scale, ai=ai)
-    if cutting:
-        p, vlabel = _trim_concat(vlabel, keep, True)
-        vparts += p
-    aparts, alabel = (_trim_concat("0:a:0", keep, False) if has_audio and cutting else ([], "0:a:0"))
-    plan.total = sum(b - a for a, b in keep)
+    ins_args, ins_index = [], {}
+    if inserts:
+        for n, ins in enumerate(inserts):
+            ins_args += ["-i", ins.path]
+            ins_index[id(ins)] = 1 + len(clips or []) + n
+        segments = _insert_segments(keep, inserts)
+        sp, vlabel, aparts, alabel = _segment_graph(info, marks, scale, segments, vlabel, ins_index)
+        vparts += sp
+        from .library import timeline_duration
+        plan.total = timeline_duration(segments)
+    else:
+        if cutting:
+            p, vlabel = _trim_concat(vlabel, keep, True)
+            vparts += p
+        aparts, alabel = (_trim_concat("0:a:0", keep, False) if has_audio and cutting else ([], "0:a:0"))
+        plan.total = sum(b - a for a, b in keep)
     venc = video_encode_args(info, gop_from_keyframes(kfs or [], info["fps"]))
     if loud:
-        g = ";".join(aparts + [f"[{alabel}]{loudnorm(loud_target, json_out=True)}[aout]"])
-        plan.analysis = base + ["-i", path, "-filter_complex", g, "-map", "[aout]", "-f", "null",
-                                "-progress", "pipe:1", "-nostats", "-"]
+        if inserts:
+            # Messung über die fertige Tonspur inkl. Clip-Ton (eigene Eingangsliste)
+            a_index = {id(ins): 1 + n for n, ins in enumerate(inserts)}
+            _, _, a_aparts, a_alabel = _segment_graph(info, marks, scale, segments, "0:v:0", a_index,
+                                                      with_video=False)
+            g = ";".join(a_aparts + [f"[{a_alabel}]{loudnorm(loud_target, json_out=True)}[aout]"])
+            a_inputs = ["-i", path] + [a for ins in inserts for a in ("-i", ins.path)]
+            plan.analysis = base + a_inputs + ["-filter_complex", g, "-map", "[aout]", "-f", "null",
+                                               "-progress", "pipe:1", "-nostats", "-"]
+        else:
+            g = ";".join(aparts + [f"[{alabel}]{loudnorm(loud_target, json_out=True)}[aout]"])
+            plan.analysis = base + ["-i", path, "-filter_complex", g, "-map", "[aout]", "-f", "null",
+                                    "-progress", "pipe:1", "-nostats", "-"]
 
     def final(meas):
         ap, al = list(aparts), alabel
         if loud:
             ap.append(f"[{al}]{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)}[aout]")
             al = "aout"
-        args = base + ["-i", path] + ai_args + ["-filter_complex", ";".join(vparts + ap), "-map", f"[{vlabel}]"]
+        args = base + ["-i", path] + ai_args + ins_args + ["-filter_complex", ";".join(vparts + ap),
+                                                           "-map", f"[{vlabel}]"]
         if has_audio:
             args += ["-map", f"[{al}]" if ap else "0:a:0"]
         args += venc
@@ -529,6 +622,8 @@ def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, 
     plan.final = final
     br = f"{info['vbitrate'] / 1e6:.1f}".replace(".", ",")
     plan.summary = f"Video wird neu kodiert: {vname}, {br} Mbit/s wie das Original."
+    if inserts:
+        plan.summary += f" {len(inserts)} Bibliotheks-Clip(s) werden eingefügt und auf Format/Bildrate normalisiert."
     plan.mode = f"neu kodiert ({vname}, {br} Mbit/s)"
     plan.size = int((info["vbitrate"] + (info["abitrate"] if has_audio else 0)) * plan.total / 8 * 1.01)
     return plan

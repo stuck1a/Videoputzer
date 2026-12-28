@@ -16,13 +16,15 @@ from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel, QComboBox,
     QFileDialog, QMessageBox, QProgressDialog, QStackedWidget, QToolButton, QSlider, QScrollBar, QScrollArea, QFrame,
-    QButtonGroup, QLineEdit, QAbstractSpinBox,
+    QButtonGroup, QLineEdit, QAbstractSpinBox, QListWidget,
 )
 
-from . import media, theme, plugins
+from . import media, theme, plugins, overlay_scan
+from .library import LibraryClip, Insert
 from .media import Mark, fmt_time
 from .widgets import VideoView, Timeline, RegionItem, Seeker, Switch, KeyButton
-from .dialogs import EditMarkDialog, PreviewDialog, HelpDialog
+from .dialogs import (EditMarkDialog, PreviewDialog, HelpDialog, BatchLoudnormDialog,
+                      OverlayCandidatesDialog, LibraryClipDialog)
 from .jobs import Job
 from .plugin_dialog import PluginDialog
 from .cards import MarkCard, display_name
@@ -62,6 +64,7 @@ class Loader(QObject):
     thumb = Signal(str, float, QImage)
     wave = Signal(str, object)
     borders = Signal(str, object)
+    overlays = Signal(str, object)
 
     def __init__(self):
         super().__init__()
@@ -108,6 +111,15 @@ class Loader(QObject):
             self.borders.emit(path, r)
         self._bg(work)
 
+    def scan_overlays(self, path, info):
+        def work():
+            try:
+                r = overlay_scan.scan(path, info)
+            except Exception:  # noqa: BLE001
+                r = []
+            self.overlays.emit(path, r)
+        self._bg(work)
+
 
 def label(text, name=None):
     lb = QLabel(text)
@@ -140,12 +152,14 @@ class MainWindow(QMainWindow):
             self.resize(1440, 900)
         self.path, self.info, self.native, self.kfs = None, None, None, None
         self.marks, self.items, self.sel, self.next_id = [], {}, None, 1
+        self.library, self.next_clip_id, self._clip_infos = [], 1, {}
         self.history, self.hidx = [], -1
         self.pos_ms = 0
         self.mode = "overlay"
         self.cards = {}
         self.job, self._tmp, self.preview_dlg, self.preview_n = None, None, None, 0
         self.detecting = False
+        self.scanning = False
 
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -157,6 +171,7 @@ class MainWindow(QMainWindow):
         self.loader.thumb.connect(lambda p, t, img: p == self.path and self.timeline.add_thumb(t, img))
         self.loader.wave.connect(self.on_wave)
         self.loader.borders.connect(self.on_borders)
+        self.loader.overlays.connect(self.on_overlays)
 
         root = QWidget()
         rl = QVBoxLayout(root)
@@ -248,6 +263,10 @@ class MainWindow(QMainWindow):
         self.lbl_saved.setToolTip("Markierungen werden bei jeder Änderung gespeichert und beim nächsten Öffnen "
                                   "desselben Videos wiederhergestellt.")
         lay.addWidget(self.lbl_saved)
+        b_batch = KeyButton("Batch-Lautstärke", None, theme.icon("volume", size=16))
+        b_batch.setToolTip("Mehrere Videos auf eine Ziel-Lautheit normalisieren (ohne KI)")
+        b_batch.clicked.connect(self.show_batch)
+        lay.addWidget(b_batch)
         lay.addWidget(tool("plugin", "Plugins verwalten (z. B. KI-Retusche)", self.show_plugins))
         lay.addWidget(tool("help", "Hilfe und Tastenkürzel (F1)", self.show_help))
         return h
@@ -408,6 +427,7 @@ class MainWindow(QMainWindow):
                                  "oder mit I, X und O schneiden.", "muted")
         self.lbl_nomarks.setAlignment(Qt.AlignCenter)
         self.card_lay.insertWidget(0, self.lbl_nomarks)
+        sv.addWidget(self._build_library())
         sv.addWidget(self._build_result())
         lay.addWidget(side)
         return page
@@ -468,19 +488,196 @@ class MainWindow(QMainWindow):
                               lambda: self.preview(), "eye")
         self.btn_end = kb("Einblendung vorbei", "E", "Ende der offenen Einblendung auf die aktuelle Position setzen",
                           self.set_end)
+        self.btn_scan = kb("Einblendungen suchen", None,
+                           "Weitere Einblendungen/Wasserzeichen ohne KI suchen (statische Bereiche)",
+                           self.scan_overlays, "scan")
         self.btn_intro = kb("Intro endet hier", "I", "Alles vor dieser Stelle wird entfernt", self.set_intro)
         self.btn_cut = kb("Stück entfernen", "X", "Anfang und danach Ende eines Stücks setzen, das herausgeschnitten wird",
                           self.toggle_cut)
         self.btn_outro = kb("Outro beginnt hier", "O", "Alles ab dieser Stelle wird entfernt", self.set_outro)
         self.btn_detect = kb("Ränder erkennen", "A", "Schwarze Ränder automatisch erkennen", self.detect_borders, "scan")
         self.btn_creset = kb("Zurücksetzen", None, "Zuschnitt auf das ganze Bild zurücksetzen", self.reset_crop, "reset")
-        self.ctx_btns = {"overlay": (self.btn_preview, self.btn_end),
+        self.ctx_btns = {"overlay": (self.btn_preview, self.btn_end, self.btn_scan),
                          "cut": (self.btn_intro, self.btn_cut, self.btn_outro),
                          "crop": (self.btn_detect, self.btn_creset)}
         for btns in self.ctx_btns.values():
             for b in btns:
                 lay.addWidget(b)
         return bar
+
+    def _build_library(self):
+        box = QWidget()
+        box.setObjectName("library")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(16, 10, 16, 4)
+        v.setSpacing(6)
+        hd = QHBoxLayout()
+        hd.addWidget(label("Bibliothek", "title"))
+        hd.addStretch()
+        self.lbl_lib_count = label("", "muted")
+        hd.addWidget(self.lbl_lib_count)
+        v.addLayout(hd)
+        self.lib_list = QListWidget()
+        self.lib_list.setMaximumHeight(110)
+        self.lib_list.setToolTip("Zusätzliche Videos, die ganz oder teilweise in die Timeline eingefügt werden. "
+                                 "Doppelklick: In-/Out-Punkt und Einfügeposition bearbeiten.")
+        self.lib_list.itemDoubleClicked.connect(lambda _i: self.library_edit())
+        v.addWidget(self.lib_list)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        for text, tip, fn in (
+                ("Hinzufügen …", "Weiteres Video in die Bibliothek laden", self.library_add),
+                ("An Position einfügen", "Ausgewählten Clip an der Abspielposition in die Timeline einfügen",
+                 self.library_insert_now),
+                ("Entfernen", "Ausgewählten Clip aus der Bibliothek entfernen", self.library_remove)):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        v.addLayout(row)
+        return box
+
+    # ================================================================== Batch / Overlay-Suche
+    def show_batch(self):
+        if self.job:
+            return
+        start = self.settings.value("last_dir", os.path.expanduser("~"))
+        target = int(self.settings.value("loud_target", -16))
+        BatchLoudnormDialog(self, LOUDNESS, target, start, VIDEO_FILTER).exec()
+
+    def scan_overlays(self):
+        if not self.info or self.scanning or self.job:
+            return
+        self.scanning = True
+        self.update_enabled()
+        self.status("Einblendungen werden gesucht (ohne KI) …")
+        QApplication.setOverrideCursor(Qt.BusyCursor)
+        self.loader.scan_overlays(self.path, self.info)
+
+    def on_overlays(self, path, candidates):
+        QApplication.restoreOverrideCursor()
+        self.scanning = False
+        self.update_enabled()
+        if path != self.path:
+            return
+        # Bereits markierte Bereiche nicht erneut vorschlagen
+        sx, sy = self.scale()
+        fresh = []
+        for c in candidates:
+            x, y, w, h = c.rect
+            dup = False
+            for m in self.marks:
+                if m.kind != "region" or not m.rect:
+                    continue
+                mx, my, mw, mh = (m.rect[0] * sx, m.rect[1] * sy, m.rect[2] * sx, m.rect[3] * sy)
+                ix = max(0, min(x + w, mx + mw) - max(x, mx))
+                iy = max(0, min(y + h, my + mh) - max(y, my))
+                if ix * iy >= 0.5 * min(w * h, mw * mh):
+                    dup = True
+                    break
+            if not dup:
+                fresh.append(c)
+        if not fresh:
+            self.status("Keine weiteren Einblendungen gefunden.")
+            return
+        dlg = OverlayCandidatesDialog(self, fresh)
+        if not dlg.exec():
+            self.status("Vorschläge verworfen.")
+            return
+        chosen = dlg.selected()
+        for c in chosen:
+            x, y, w, h = c.rect
+            self.marks.append(Mark(self.next_id, "region", c.start, c.end,
+                                   [x / sx, y / sy, w / sx, h / sy]))
+            self.next_id += 1
+        self.rebuild_items()
+        self.commit("Einblendungen gefunden")
+        self.status(f"{len(chosen)} Einblendung(en) übernommen.")
+
+    # ================================================================== Bibliothek
+    def clip_info(self, clip):
+        key = clip.path
+        if key not in self._clip_infos:
+            self._clip_infos[key] = media.probe(clip.path)
+        return self._clip_infos[key]
+
+    def resolved_inserts(self):
+        out = []
+        for clip in self.library:
+            if clip.at is None:
+                continue
+            try:
+                out.append(Insert(clip, self.clip_info(clip)))
+            except Exception:  # noqa: BLE001 - fehlende Datei blockiert den Export nicht still
+                raise ValueError(f"Bibliotheks-Clip nicht lesbar: {clip.display}")
+        return out
+
+    def refresh_library(self):
+        self.lib_list.clear()
+        for clip in self.library:
+            try:
+                dur = clip.duration(self.clip_info(clip))
+                span = f"{fmt_time(clip.start)}–{fmt_time(clip.start + dur)}"
+            except Exception:  # noqa: BLE001
+                span = "Datei fehlt"
+            where = f"eingefügt bei {fmt_time(clip.at)}" if clip.at is not None else "nicht eingefügt"
+            self.lib_list.addItem(f"{clip.display}  ·  {span}  ·  {where}")
+        self.lbl_lib_count.setText(str(len(self.library)) if self.library else "")
+
+    def _selected_clip(self):
+        row = self.lib_list.currentRow()
+        return self.library[row] if 0 <= row < len(self.library) else None
+
+    def library_add(self):
+        if not self.info:
+            return
+        start = self.settings.value("last_dir", os.path.expanduser("~"))
+        paths, _ = QFileDialog.getOpenFileNames(self, "Videos zur Bibliothek hinzufügen", start, VIDEO_FILTER)
+        added = 0
+        for path in paths:
+            try:
+                info = media.probe(path)
+            except Exception as e:  # noqa: BLE001
+                QMessageBox.warning(self, APP, f"{os.path.basename(path)} kann nicht geladen werden.\n\n{e}")
+                continue
+            clip = LibraryClip(self.next_clip_id, path)
+            self.next_clip_id += 1
+            self._clip_infos[path] = info
+            self.library.append(clip)
+            added += 1
+        if added:
+            self.commit("Bibliotheks-Clip hinzugefügt")
+            self.status(f"{added} Clip(s) in der Bibliothek. „An Position einfügen“ schneidet ihn in die Timeline.")
+
+    def library_remove(self):
+        clip = self._selected_clip()
+        if clip:
+            self.library.remove(clip)
+            self.commit("Bibliotheks-Clip entfernt")
+
+    def library_insert_now(self):
+        clip = self._selected_clip()
+        if clip:
+            clip.at = round(self.now(), 3)
+            self.commit("Clip eingefügt")
+            self.status(f"{clip.display} wird bei {fmt_time(clip.at)} eingefügt.")
+
+    def library_edit(self):
+        clip = self._selected_clip()
+        if not clip or not self.info:
+            return
+        try:
+            info = self.clip_info(clip)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, APP, f"Clip kann nicht geladen werden.\n\n{e}")
+            return
+        dlg = LibraryClipDialog(self, clip, info, self.info["dur"], self.info["fps"], self.now())
+        if dlg.exec():
+            clip.start, clip.end, clip.at = dlg.values()
+            if clip.end >= info["dur"] - 0.04:
+                clip.end = None
+            self.commit("Bibliotheks-Clip bearbeitet")
 
     def _build_result(self):
         box = QWidget()
@@ -683,6 +880,7 @@ class MainWindow(QMainWindow):
         self.clear_items()
         self.path, self.info, self.native, self.kfs = path, info, None, None
         self.marks, self.sel, self.next_id, self.pos_ms = [], None, 1, 0
+        self.library, self.next_clip_id = [], 1
         self.load_project()
         self.history, self.hidx = [("Geöffnet", self.snapshot())], 0
         self.timeline.kfs = []
@@ -765,7 +963,8 @@ class MainWindow(QMainWindow):
             return
         try:
             with open(self.project_file(), "w", encoding="utf-8") as f:
-                json.dump({"path": self.path, "marks": [asdict(m) for m in self.marks]}, f, indent=1)
+                json.dump({"path": self.path, "marks": [asdict(m) for m in self.marks],
+                           "library": [asdict(c) for c in self.library]}, f, indent=1)
         except OSError as e:
             self.status(f"Markierungen konnten nicht gespeichert werden: {e}")
 
@@ -774,12 +973,16 @@ class MainWindow(QMainWindow):
             with open(self.project_file(), encoding="utf-8") as f:
                 d = json.load(f)
             self.marks = [Mark(**m) for m in d.get("marks", [])]
+            # Ältere Projektdateien haben keine Bibliothek -> leer (rückwärtskompatibel)
+            self.library = [LibraryClip(**c) for c in d.get("library", [])]
         except (OSError, ValueError, TypeError):
-            self.marks = []
+            self.marks, self.library = [], []
         self.next_id = max((m.id for m in self.marks), default=0) + 1
+        self.next_clip_id = max((c.id for c in self.library), default=0) + 1
 
     def snapshot(self):
-        return [asdict(m) for m in self.marks]
+        return {"marks": [asdict(m) for m in self.marks],
+                "library": [asdict(c) for c in self.library]}
 
     def commit(self, label_):
         snap = self.snapshot()
@@ -795,8 +998,12 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def restore(self, snap):
-        self.marks = [Mark(**copy.deepcopy(d)) for d in snap]
+        if isinstance(snap, list):  # alter Verlauf nur mit Markierungen
+            snap = {"marks": snap, "library": []}
+        self.marks = [Mark(**copy.deepcopy(d)) for d in snap.get("marks", [])]
+        self.library = [LibraryClip(**copy.deepcopy(d)) for d in snap.get("library", [])]
         self.next_id = max(self.next_id, max((m.id for m in self.marks), default=0) + 1)
+        self.next_clip_id = max(self.next_clip_id, max((c.id for c in self.library), default=0) + 1)
         if self.mark_by_id(self.sel) is None:
             self.sel = None
         self.rebuild_items()
@@ -1167,6 +1374,7 @@ class MainWindow(QMainWindow):
                 self.card_lay.insertWidget(self.card_lay.count() - 1, c)
                 c.set_selected(m.id == self.sel)
                 self.cards[m.id] = c
+        self.refresh_library()
         self.lbl_nomarks.setVisible(not self.marks)
         self.lbl_count.setText(str(len(self.marks)) if self.marks else "")
         for i, it in self.items.items():
@@ -1206,6 +1414,7 @@ class MainWindow(QMainWindow):
             w.setEnabled(loaded)
         self.btn_preview.setEnabled(loaded and not busy)
         self.btn_detect.setEnabled(loaded and not busy and not self.detecting)
+        self.btn_scan.setEnabled(loaded and not busy and not self.scanning)
         self.btn_creset.setEnabled(loaded and any(m.kind == "crop" for m in self.marks))
         sel = self.mark_by_id(self.sel)
         timed = sel is not None and sel.kind != "crop"
@@ -1223,7 +1432,8 @@ class MainWindow(QMainWindow):
         return media.plan_export(self.path, out or self.path, self.info, self.marks, self.default_method(),
                                  self.loud.currentData() if self.chk_loud.isChecked() else None,
                                  self.scale(), self.kfs, self.chk_exact.isChecked(), tmpdir=tmpdir,
-                                 clips=self.ai_clips() if clips is None else clips)
+                                 clips=self.ai_clips() if clips is None else clips,
+                                 inserts=self.resolved_inserts())
 
     def update_result(self):
         r = self.res
