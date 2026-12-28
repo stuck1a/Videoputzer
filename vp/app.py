@@ -561,23 +561,10 @@ class MainWindow(QMainWindow):
         self.update_enabled()
         if path != self.path:
             return
-        # Bereits markierte Bereiche nicht erneut vorschlagen
+        # Bereits markierte Bereiche nicht erneut vorschlagen – aber nur bei
+        # räumlicher UND zeitlicher Überlappung (wiederkehrendes Overlay).
         sx, sy = self.scale()
-        fresh = []
-        for c in candidates:
-            x, y, w, h = c.rect
-            dup = False
-            for m in self.marks:
-                if m.kind != "region" or not m.rect:
-                    continue
-                mx, my, mw, mh = (m.rect[0] * sx, m.rect[1] * sy, m.rect[2] * sx, m.rect[3] * sy)
-                ix = max(0, min(x + w, mx + mw) - max(x, mx))
-                iy = max(0, min(y + h, my + mh) - max(y, my))
-                if ix * iy >= 0.5 * min(w * h, mw * mh):
-                    dup = True
-                    break
-            if not dup:
-                fresh.append(c)
+        fresh = overlay_scan.filter_marked(candidates, self.marks, (sx, sy), self.info["dur"])
         if not fresh:
             self.status("Keine weiteren Einblendungen gefunden.")
             return
@@ -1428,12 +1415,12 @@ class MainWindow(QMainWindow):
         self.btn_redo.setToolTip(f"Wiederholen: {self.history[self.hidx + 1][0]} (Strg+Y)" if can_redo
                                  else "Wiederholen (Strg+Y)")
 
-    def current_plan(self, out=None, tmpdir=None, clips=None):
+    def current_plan(self, out=None, tmpdir=None, clips=None, overwrite=False):
         return media.plan_export(self.path, out or self.path, self.info, self.marks, self.default_method(),
                                  self.loud.currentData() if self.chk_loud.isChecked() else None,
                                  self.scale(), self.kfs, self.chk_exact.isChecked(), tmpdir=tmpdir,
                                  clips=self.ai_clips() if clips is None else clips,
-                                 inserts=self.resolved_inserts())
+                                 inserts=self.resolved_inserts(), overwrite=overwrite)
 
     def update_result(self):
         r = self.res
@@ -1505,11 +1492,15 @@ class MainWindow(QMainWindow):
             self._on_ok()
             return
         lbl, args, total = self._steps.pop(0)
+        self._cur_label = lbl
         if callable(args):
-            args = args(self._prev_log)
+            try:
+                args = args(self._prev_log)
+            except OSError as e:  # z. B. Temp-Datei im Zielordner nicht anlegbar
+                self._step_done(False, str(e), False)
+                return
         self.progress.setLabelText(lbl)
         self.progress.setValue(0)
-        self._cur_label = lbl
         self.job = Job(args, total, self)
         self.job.progress.connect(lambda f: self.progress.setValue(int(f * 1000)))
         self.job.status.connect(lambda t, lbl=lbl: self.progress.setLabelText(f"{lbl}\n{t}"))
@@ -1566,7 +1557,10 @@ class MainWindow(QMainWindow):
             return
         clips = self.ai_clips()
         try:
-            plan = self.current_plan(out, self.tmpdir(), clips)
+            # Existiert die Datei schon, hat der Speichern-Dialog das
+            # Überschreiben bestätigt; sonst darf eine spät angelegte
+            # Datei am Zielpfad nicht überschrieben werden (commit weicht aus).
+            plan = self.current_plan(out, self.tmpdir(), clips, overwrite=os.path.exists(out))
             steps = self.ai_steps(clips)
         except (ValueError, OSError) as e:
             QMessageBox.information(self, APP, str(e))
@@ -1576,14 +1570,16 @@ class MainWindow(QMainWindow):
         steps.append(("Video wird erstellt …" if plan.reencode else "Video wird geschrieben …",
                       lambda log: plan.final(media.parse_loudnorm(log)), plan.total))
 
-        def cleanup():
+        def done():
             try:
-                if os.path.exists(out):
-                    os.remove(out)
-            except OSError:
-                pass
+                actual = plan.commit()
+            except OSError as e:
+                plan.cleanup()
+                QMessageBox.warning(self, APP, f"Die Datei konnte nicht gespeichert werden.\n\n{e}")
+                return
+            self.export_done(actual)
 
-        self.run_steps(steps, lambda: self.export_done(out), cleanup)
+        self.run_steps(steps, done, plan.cleanup)
 
     def export_done(self, out):
         self.status(f"Gespeichert: {out}")

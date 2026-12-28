@@ -145,28 +145,32 @@ def _overlap(a, b):
     return inter / max(1, min(aw * ah, bw * bh)) if inter else 0.0
 
 
-def _refine_time(frames, w, rect, rate, dur, coarse=None):
-    """Start/Ende über Template-Abgleich aller Abtastbilder verfeinern."""
+def _refine_times(frames, w, rect, rate, dur, template_frames=None):
+    """Alle Zeitläufe über Template-Abgleich aller Abtastbilder verfeinern.
+
+    template_frames: Indizes der Bilder aus den Fenstern, in denen das
+    Rechteck erkannt wurde (dort ist die Einblendung anwesend). So bleibt
+    das Template auch bei wiederkehrenden Einblendungen sauber, statt
+    über die Lücke zwischen zwei Auftritten gemittelt zu werden.
+    Liefert [(start, end), …] – disjunkte Auftritte bleiben getrennt."""
     x, y, bw, bh = rect
-    # Template: Mittelbild der mittleren Frames des groben Zeitbereichs
     def region(f):
         return [f[(y + dy) * w + x + dx] for dy in range(bh) for dx in range(bw)]
     regions = [region(f) for f in frames]
-    lo, hi = coarse or (0, len(frames))
-    lo, hi = max(0, lo), min(len(frames), hi)
-    if hi <= lo:
-        lo, hi = 0, len(frames)
-    # Template: Median der Bilder im groben Zeitbereich (robust gegen
-    # Bilder kurz vor/nach dem Erscheinen der Einblendung)
+    idx = [k for k in (template_frames or range(len(frames))) if 0 <= k < len(frames)]
+    if not idx:
+        idx = list(range(len(frames)))
+    # Template: Median der Erkennungs-Bilder (robust gegen Bilder kurz
+    # vor/nach dem Erscheinen der Einblendung)
     template = []
     for i in range(bw * bh):
-        vals = sorted(regions[k][i] for k in range(lo, hi))
+        vals = sorted(regions[k][i] for k in idx)
         template.append(vals[len(vals) // 2])
-    # Nur statische Pixel des groben Zeitbereichs vergleichen: der
+    # Nur statische Pixel der Erkennungs-Bilder vergleichen: der
     # bewegte Hintergrund im Rechteckrand darf nicht mitzählen.
     mask = []
     for i in range(bw * bh):
-        vals = [regions[k][i] for k in range(lo, hi)]
+        vals = [regions[k][i] for k in idx]
         m = sum(vals) / len(vals)
         std = (sum((v - m) ** 2 for v in vals) / len(vals)) ** 0.5
         if std <= STATIC_STD:
@@ -179,8 +183,9 @@ def _refine_time(frames, w, rect, rate, dur, coarse=None):
         if d <= MATCH_DIFF:
             hits.append(i)
     if not hits:
-        return None
-    # Längsten zusammenhängenden Lauf (Lücken bis 1 Bild erlaubt) nehmen
+        return []
+    # Zusammenhängende Läufe (Lücken bis 1 Bild erlaubt) – alle behalten,
+    # damit ein wiederkehrendes Overlay jeden Auftritt als Vorschlag gibt.
     runs, run = [], [hits[0]]
     for i in hits[1:]:
         if i - run[-1] <= 2:
@@ -189,10 +194,7 @@ def _refine_time(frames, w, rect, rate, dur, coarse=None):
             runs.append(run)
             run = [i]
     runs.append(run)
-    run = max(runs, key=len)
-    start = run[0] / rate
-    end = min(dur, (run[-1] + 1) / rate)
-    return start, end
+    return [(r[0] / rate, min(dur, (r[-1] + 1) / rate)) for r in runs]
 
 
 def analyze(frames, w, h, rate, orig_w, orig_h, dur):
@@ -201,7 +203,7 @@ def analyze(frames, w, h, rate, orig_w, orig_h, dur):
         return []
     win = max(4, int(round(WINDOW_S * rate)))
     step = max(1, win // 2)
-    merged = []  # [x, y, bw, bh, fill, first_window, last_window] in Auswertungs-Pixeln
+    merged = []  # [x, y, bw, bh, fill, [Fensterstarts]] in Auswertungs-Pixeln
     starts = list(range(0, max(1, len(frames) - win + 1), step))
     if starts[-1] != len(frames) - win and len(frames) > win:
         starts.append(len(frames) - win)
@@ -215,27 +217,58 @@ def analyze(frames, w, h, rate, orig_w, orig_h, dur):
                 y2 = max(hit[1] + hit[3], rect[1] + rect[3])
                 hit[0], hit[1], hit[2], hit[3] = x1, y1, x2 - x1, y2 - y1
                 hit[4] = max(hit[4], fill)
-                hit[6] = s
+                if s not in hit[5]:
+                    hit[5].append(s)
             else:
-                merged.append([rect[0], rect[1], rect[2], rect[3], fill, s, s])
+                merged.append([rect[0], rect[1], rect[2], rect[3], fill, [s]])
     out = []
     sx, sy = orig_w / w, orig_h / h
-    for x, y, bw, bh, fill, first, last in merged:
-        refined = _refine_time(frames, w, (x, y, bw, bh), rate, dur, coarse=(first, last + win))
-        if refined:
-            start, end = refined
-        else:
-            start, end = first / rate, min(dur, (last + win) / rate)
-        if end - start < MIN_DURATION or bw * bh > 0.3 * w * h:
+    for x, y, bw, bh, fill, windows in merged:
+        if bw * bh > 0.3 * w * h:
             continue
+        template_frames = sorted({k for s in windows for k in range(s, min(len(frames), s + win))})
+        spans = _refine_times(frames, w, (x, y, bw, bh), rate, dur, template_frames)
+        if not spans:  # kein Template-Treffer: grober Bereich der Erkennungs-Fenster
+            spans = [(windows[0] / rate, min(dur, (windows[-1] + win) / rate))]
         rect = [int(round(x * sx)), int(round(y * sy)),
                 int(round(bw * sx)), int(round(bh * sy))]
         rect[2] = min(rect[2], orig_w - rect[0])
         rect[3] = min(rect[3], orig_h - rect[1])
-        out.append(Candidate(rect=rect, start=round(start, 2), end=round(end, 2),
-                             score=round(fill, 2)))
+        for start, end in spans:
+            if end - start < MIN_DURATION:
+                continue
+            out.append(Candidate(rect=list(rect), start=round(start, 2), end=round(end, 2),
+                                 score=round(fill, 2)))
     out.sort(key=lambda c: (c.start, c.rect[1], c.rect[0]))
     return out
+
+
+def filter_marked(candidates, marks, scale, dur):
+    """Vorschläge verwerfen, die eine vorhandene Einblendungs-Markierung
+    räumlich UND zeitlich überlappen. Dieselbe Stelle zu einer anderen
+    Zeit (wiederkehrendes Overlay) bleibt ein neuer Vorschlag.
+    marks: media.Mark-Liste (rect in Player-Koordinaten), scale: (sx, sy)
+    Player -> Original-Pixel, dur: Videolänge für offene Markierungen."""
+    sx, sy = scale
+    fresh = []
+    for c in candidates:
+        x, y, w, h = c.rect
+        dup = False
+        for m in marks:
+            if m.kind != "region" or not m.rect:
+                continue
+            m_end = m.end if m.end is not None else dur
+            if not (c.start < m_end and m.start < c.end):
+                continue  # keine Zeitüberlappung: kein Duplikat
+            mx, my, mw, mh = (m.rect[0] * sx, m.rect[1] * sy, m.rect[2] * sx, m.rect[3] * sy)
+            ix = max(0, min(x + w, mx + mw) - max(x, mx))
+            iy = max(0, min(y + h, my + mh) - max(y, my))
+            if ix * iy >= 0.5 * min(w * h, mw * mh):
+                dup = True
+                break
+        if not dup:
+            fresh.append(c)
+    return fresh
 
 
 def scan(path, info, rate=SAMPLE_RATE):

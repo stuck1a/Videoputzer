@@ -2,6 +2,7 @@
 Aufruf: python tests/test_features.py
 Erzeugt synthetische Videos in %TEMP%/videoputzer-test und prüft echte Ergebnisse.
 """
+import json
 import os
 import subprocess
 import sys
@@ -43,6 +44,7 @@ def lufs(p):
 
 
 def run_plan(plan):
+    """Plan ausführen und committen; liefert den tatsächlichen Zielpfad."""
     meas = None
     if plan.analysis:
         r = subprocess.run(plan.analysis, capture_output=True, text=True)
@@ -51,6 +53,22 @@ def run_plan(plan):
         assert meas, "keine loudnorm-Messwerte"
     r = subprocess.run(plan.final(meas), capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-3000:]
+    return plan.commit()
+
+
+def fresh(name):
+    """Zielpfad in TMP, ggf. Altstand entfernen (Commit überschreibt nie)."""
+    p = os.path.join(TMP, name)
+    if os.path.exists(p):
+        os.remove(p)
+    return p
+
+
+def stream_dur(path, kind):
+    r = subprocess.run([media.FFPROBE, "-v", "error", "-show_streams", "-of", "json", path],
+                       capture_output=True, text=True)
+    s = next(s for s in json.loads(r.stdout)["streams"] if s["codec_type"] == kind)
+    return float(s["duration"])
 
 
 # ------------------------------------------------------------------ Testmedien
@@ -77,6 +95,19 @@ with_overlay = make("feat_overlay.mp4",
 without_overlay = make("feat_clean.mp4",
                        ["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=12",
                         "-vf", pan, "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+# Clip, dessen Ton (1 s) deutlich kürzer ist als sein Bild (4 s)
+short_audio_clip = make("feat_clip_short_audio.mp4",
+                        ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4",
+                         "-f", "lavfi", "-i", "sine=frequency=880:duration=1",
+                         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+# Dasselbe Overlay zweimal: 3-7 s und 12-16 s (schnellerer Pan, damit der
+# Hintergrund an beiden Stellen ausreichend bewegt ist)
+overlay_twice = make("feat_overlay_twice.mp4",
+                     ["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=20",
+                      "-vf", "crop=640:360:'mod(t*120,640)':180"
+                             ",drawbox=x=480:y=20:w=120:h=50:color=white:t=fill"
+                             ":enable='between(t,3,7)+between(t,12,16)'",
+                      "-c:v", "libx264", "-pix_fmt", "yuv420p"])
 
 
 # ------------------------------------------------------------------ 1. Batch
@@ -90,7 +121,7 @@ def test_batch():
     results = []
     for item in items[:2]:
         assert item.plan and item.out.endswith("_normalisiert.mp4"), item.out
-        run_plan(item.plan)
+        item.out = run_plan(item.plan)
         got = lufs(item.out)
         results.append(f"{item.name} -> {got:.1f} LUFS")
         assert abs(got - (-16)) <= 1.0, f"{item.name}: {got} LUFS statt -16"
@@ -125,11 +156,11 @@ check("bibliothek_timeline", test_timeline)
 def test_library_export():
     info, cinfo = media.probe(quiet), media.probe(clip)
     ins = [Insert(LibraryClip(1, clip, 1.0, 3.0, at=2.0), cinfo)]
-    out = os.path.join(TMP, "feat_with_clip.mp4")
+    out = fresh("feat_with_clip.mp4")
     plan = media.plan_export(quiet, out, info, [], "delogo", -16, (1.0, 1.0), None,
                              exact=False, inserts=ins)
     assert abs(plan.total - 8.0) < 0.01, plan.total
-    run_plan(plan)
+    out = run_plan(plan)
     o = media.probe(out)
     assert (o["w"], o["h"]) == (640, 360), o
     assert abs(o["dur"] - 8.0) < 0.4, o["dur"]
@@ -143,10 +174,10 @@ check("bibliothek_export", test_library_export)
 def test_library_noaudio_clip():
     info = media.probe(quiet)
     ins = [Insert(LibraryClip(1, silent, 0.0, 2.0, at=6.0), media.probe(silent))]
-    out = os.path.join(TMP, "feat_with_silent_clip.mp4")
+    out = fresh("feat_with_silent_clip.mp4")
     plan = media.plan_export(quiet, out, info, [], "delogo", None, (1.0, 1.0), None,
                              exact=False, inserts=ins)
-    run_plan(plan)
+    out = run_plan(plan)
     o = media.probe(out)
     assert o["audio"] and abs(o["dur"] - 8.0) < 0.4, o
     return f"Clip ohne Ton -> Stille, {o['dur']:.2f}s, Tonspur vorhanden"
@@ -178,6 +209,181 @@ def test_overlay_none():
 
 
 check("overlay_kein_fehltreffer", test_overlay_none)
+
+
+# ------------------------------------------------- 4. Review-Regressionen
+def test_insert_short_audio():
+    """Clip-Ton kürzer als Clip-Bild: auf Clip-Dauer padden (auch Analyse)."""
+    info, cinfo = media.probe(quiet), media.probe(short_audio_clip)
+    ins = [Insert(LibraryClip(1, short_audio_clip, 0.0, 4.0, at=2.0), cinfo)]
+    plan = media.plan_export(quiet, fresh("feat_short_audio.mp4"), info, [],
+                             "delogo", -16, (1.0, 1.0), None, exact=False, inserts=ins)
+    out = run_plan(plan)  # inkl. Lautheits-Analyse über denselben Graphen
+    assert abs(stream_dur(out, "audio") - 10.0) < 0.4, stream_dur(out, "audio")
+    # Insert-Bereich komplett hinter dem Ton-Ende (2-4 s, Ton endet bei 1 s)
+    ins = [Insert(LibraryClip(2, short_audio_clip, 2.0, 4.0, at=2.0), cinfo)]
+    plan = media.plan_export(quiet, fresh("feat_short_audio_late.mp4"), info, [],
+                             "delogo", -16, (1.0, 1.0), None, exact=False, inserts=ins)
+    out = run_plan(plan)
+    assert abs(stream_dur(out, "audio") - 8.0) < 0.4, stream_dur(out, "audio")
+    return "1s Ton in 4s Clip -> Tonspur 10s (6+4); Bereich hinter Ton-Ende -> 8s"
+
+
+check("insert_ton_gepaddet", test_insert_short_audio)
+
+
+def test_insert_multichannel():
+    """5.1-Hauptvideo behält Layout, Mono-Insert wird normalisiert."""
+    if "ac3" not in media.encoders():
+        return "übersprungen (kein ac3-Encoder)"
+    main = make("feat_main_51.mkv",
+                ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                 "-af", "pan=5.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "ac3"])
+    info = media.probe(main)
+    assert info["ach"] == 6 and info["alayout"].startswith("5.1"), info
+    ins = [Insert(LibraryClip(1, clip, 0.0, 2.0, at=2.0), media.probe(clip)),
+           Insert(LibraryClip(2, silent, 0.0, 1.0, at=4.0), media.probe(silent))]
+    plan = media.plan_export(main, fresh("feat_51_insert.mkv"), info, [],
+                             "delogo", -16, (1.0, 1.0), None, exact=False, inserts=ins)
+    o = media.probe(run_plan(plan))
+    assert o["ach"] == 6 and o["alayout"].startswith("5.1"), o
+    return f"5.1 bleibt 5.1 ({o['alayout']}, {o['ach']} Kanäle) trotz Mono-/Stille-Insert + Loudnorm"
+
+
+check("insert_multichannel", test_insert_multichannel)
+
+
+def test_insert_10bit():
+    """10-Bit-Hauptvideo wird beim Insert nicht auf 8 Bit konvertiert."""
+    if "libx265" not in media.encoders():
+        return "übersprungen (kein libx265-Encoder)"
+    main = make("feat_main_10bit.mkv",
+                ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                 "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-profile:v", "main10",
+                 "-c:a", "aac", "-shortest"])
+    info = media.probe(main)
+    assert info["pix_fmt"] == "yuv420p10le", info
+    ins = [Insert(LibraryClip(1, clip, 0.0, 2.0, at=2.0), media.probe(clip))]
+    plan = media.plan_export(main, fresh("feat_10bit_insert.mkv"), info, [],
+                             "delogo", None, (1.0, 1.0), None, exact=False, inserts=ins)
+    o = media.probe(run_plan(plan))
+    assert o["pix_fmt"] == "yuv420p10le", o
+    return f"yuv420p10le bleibt erhalten ({o['profile']})"
+
+
+check("insert_10bit", test_insert_10bit)
+
+
+def test_overlay_recurring():
+    """Wiederkehrendes identisches Overlay: beide Intervalle vorschlagen."""
+    cands = overlay_scan.scan(overlay_twice, media.probe(overlay_twice))
+    spans = [(c.start, c.end) for c in cands]
+    assert len(cands) == 2, spans
+    assert abs(cands[0].start - 3.0) <= 1.0 and abs(cands[0].end - 7.0) <= 1.0, spans
+    assert abs(cands[1].start - 12.0) <= 1.0 and abs(cands[1].end - 16.0) <= 1.0, spans
+    return f"beide Auftritte gefunden: {spans} (wahr: 3-7, 12-16)"
+
+
+check("overlay_wiederkehrend", test_overlay_recurring)
+
+
+def test_overlay_dedup_time():
+    """Dedup nur bei räumlicher UND zeitlicher Überlappung."""
+    cand = overlay_scan.Candidate
+    marks = [media.Mark(1, "region", 3.0, 7.0, [480, 20, 120, 50])]
+    cands = [cand([480, 20, 120, 50], 12.0, 16.0),   # gleiche Stelle, andere Zeit -> neu
+             cand([480, 20, 120, 50], 5.0, 9.0),     # überlappt Markierung -> Duplikat
+             cand([480, 20, 120, 50], 7.0, 11.0),    # grenzt nur an -> neu
+             cand([10, 200, 120, 50], 5.0, 9.0)]     # andere Stelle, gleiche Zeit -> neu
+    fresh = overlay_scan.filter_marked(cands, marks, (1.0, 1.0), 20.0)
+    assert [(c.start, c.end) for c in fresh] == [(12.0, 16.0), (7.0, 11.0), (5.0, 9.0)], fresh
+    # Offene Markierung (kein Ende) reicht bis zum Videodende
+    marks = [media.Mark(1, "region", 10.0, None, [480, 20, 120, 50])]
+    fresh = overlay_scan.filter_marked(cands[:1], marks, (1.0, 1.0), 20.0)
+    assert fresh == [], fresh
+    return "andere Zeit bleibt Vorschlag, Zeitüberlappung wird verworfen"
+
+
+check("overlay_dedup_zeit", test_overlay_dedup_time)
+
+
+def test_batch_late_collision():
+    """Spät angelegte Zieldatei wird nie überschrieben; Abbruch räumt auf."""
+    outdir = os.path.join(TMP, "feat_batch_collision")
+    os.makedirs(outdir, exist_ok=True)
+    for f in os.listdir(outdir):
+        os.remove(os.path.join(outdir, f))
+    item = batch.plan_batch([quiet], outdir, -16)[0]
+    steps = batch.steps_for(item)
+    r = subprocess.run(steps[0][1], capture_output=True, text=True)  # Analyse
+    assert r.returncode == 0, r.stderr[-2000:]
+    sentinel = b"SENTINEL-nicht-ueberschreiben"
+    with open(item.out, "wb") as f:  # Datei taucht erst nach der Planung auf
+        f.write(sentinel)
+    r = subprocess.run(steps[1][1](r.stderr), capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-3000:]
+    planned = item.out
+    batch.commit(item)
+    with open(planned, "rb") as f:
+        assert f.read() == sentinel, "Sentinel wurde überschrieben"
+    assert item.out != planned and item.out.endswith("_normalisiert_2.mp4"), item.out
+    assert media.probe(item.out)["audio"]
+    assert not [f for f in os.listdir(outdir) if ".videoputzer-" in f], os.listdir(outdir)
+    # Abbruch nach final()-Start: Temp-Datei wird entfernt, kein Ziel angelegt
+    item2 = batch.plan_batch([quiet], outdir, -16)[0]
+    steps = batch.steps_for(item2)
+    r = subprocess.run(steps[0][1], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    tmp = steps[1][1](r.stderr)[-1]
+    assert os.path.exists(tmp) and tmp != item2.out
+    batch.discard(item2)
+    assert not os.path.exists(tmp) and not os.path.exists(item2.out)
+    with open(planned, "rb") as f:
+        assert f.read() == sentinel
+    return "Sentinel intakt, Ausgabe wich auf _2 aus; Abbruch ohne Temp-Rest"
+
+
+check("batch_spaete_kollision", test_batch_late_collision)
+
+
+def test_batch_dialog():
+    """Abschlussbericht bleibt stehen; reject()/Fenster-X stoppen die Queue."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from vp.dialogs import BatchLoudnormDialog
+    app = QApplication.instance() or QApplication(sys.argv)
+    dlg = BatchLoudnormDialog(None, [(-16, "-16 LUFS")], -16, TMP, "*.mp4")
+    dlg.paths = [quiet]
+    dlg._results = ["feat_quiet.mp4: fertig"]
+    dlg._queue = []
+    dlg._next()
+    assert dlg.status.text().startswith("Fertig."), dlg.status.text()
+    assert "feat_quiet.mp4: fertig" in dlg.status.text()
+    assert dlg.btn_start.isEnabled()
+
+    class FakeJob:
+        canceled = False
+
+        def cancel(self):
+            self.canceled = True
+
+    for close in ("reject", "close"):
+        d = BatchLoudnormDialog(None, [(-16, "-16 LUFS")], -16, TMP, "*.mp4")
+        job = FakeJob()
+        d.job, d._queue, d._steps = job, [object()], [object()]
+        if close == "reject":
+            d.reject()
+        else:
+            d.show()
+            d.close()
+        assert job.canceled and d._queue == [] and d._steps == [], close
+    return "Bericht bleibt stehen; Escape/X brechen Job + Queue ab"
+
+
+check("batch_dialog_bericht_abbruch", test_batch_dialog)
 
 
 print("\nFehler:", fails)

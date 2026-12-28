@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from typing import Optional
 
@@ -151,6 +152,8 @@ def probe(path):
         "audio": a is not None,
         "acodec": a.get("codec_name", "") if a else "", "abitrate": abr,
         "asr": _int(a.get("sample_rate")) if a else 0, "ach": _int(a.get("channels")) if a else 0,
+        "alayout": (a.get("channel_layout") or "") if a else "",
+        "adur": float(a.get("duration") or 0) if a else 0.0,
     }
 
 
@@ -406,15 +409,83 @@ def parse_loudnorm(stderr):
 # --------------------------------------------------------------------------- Exportplan
 
 class Plan:
-    def __init__(self):
+    """Exportplan. ffmpeg schreibt immer in eine exklusiv reservierte
+    Temp-Datei im Zielordner; erst commit() benennt sie atomar auf den
+    Zielpfad um. So kann eine erst nach der Planung angelegte Datei am
+    Zielpfad nie überschrieben werden – commit() weicht dann auf den
+    nächsten freien nummerierten Namen aus (außer overwrite=True, wenn
+    der Nutzer das Überschreiben genau dieser Datei bestätigt hat)."""
+
+    def __init__(self, out="", overwrite=False):
         self.analysis = None   # ffmpeg-Argumente der Lautheitsmessung oder None
-        self.final = None      # fn(messwerte) -> ffmpeg-Argumente
+        self.final = None      # fn(messwerte) -> ffmpeg-Argumente (schreibt in die Temp-Datei)
         self.total = 0.0       # Dauer des Ergebnisses
         self.summary = ""
         self.reencode = False
         self.mode = ""         # kurze Beschreibung für die Ergebnis-Übersicht
         self.note = ""         # Hinweis zur Schnittgenauigkeit
         self.size = 0          # geschätzte Dateigröße in Byte
+        self.out = out         # gewünschter Zielpfad; nach commit() der tatsächliche
+        self.overwrite = overwrite
+        self._tmp = None       # Temp-Datei des laufenden final()-Laufs
+
+    def _reserve_tmp(self):
+        """Exklusive Temp-Datei im Zielordner anlegen (ffmpeg überschreibt
+        nur diese eigene Datei) und ihren Pfad liefern."""
+        self.cleanup()
+        directory = os.path.dirname(os.path.abspath(self.out))
+        base, ext = os.path.splitext(os.path.basename(self.out))
+        fd, self._tmp = tempfile.mkstemp(prefix=f".{base[:60]}.videoputzer-", suffix=ext, dir=directory)
+        os.close(fd)
+        return self._tmp
+
+    def commit(self):
+        """Fertige Temp-Datei ohne Überschreiben auf den Zielpfad bringen.
+        Liefert den tatsächlichen Zielpfad (ggf. nummeriert ausgewichen)."""
+        if not self._tmp:
+            return self.out
+        tmp, self._tmp = self._tmp, None
+        if self.overwrite:
+            os.replace(tmp, self.out)
+            return self.out
+        base, ext = os.path.splitext(self.out)
+        cand, n = self.out, 2
+        while True:
+            try:
+                os.link(tmp, cand)  # atomar, schlägt fehl statt zu überschreiben
+            except FileExistsError:
+                cand = f"{base}_{n}{ext}"
+                n += 1
+                continue
+            except OSError:
+                # Dateisystem ohne Hardlinks (z. B. exFAT): Ziel exklusiv
+                # reservieren und die eigene Reservierung ersetzen.
+                try:
+                    fd = os.open(cand, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except FileExistsError:
+                    cand = f"{base}_{n}{ext}"
+                    n += 1
+                    continue
+                os.close(fd)
+                try:
+                    os.replace(tmp, cand)
+                except OSError:
+                    os.remove(cand)  # eigene Reservierung nicht liegen lassen
+                    raise
+                self.out = cand
+                return cand
+            os.remove(tmp)
+            self.out = cand
+            return cand
+
+    def cleanup(self):
+        """Temp-Datei eines abgebrochenen/fehlgeschlagenen Laufs entfernen."""
+        if self._tmp:
+            try:
+                os.remove(self._tmp)
+            except OSError:
+                pass
+            self._tmp = None
 
 
 def _concat_list(path, segs, start, listfile):
@@ -440,6 +511,25 @@ def _insert_segments(keep, inserts):
     return build_timeline(keep, inserts)
 
 
+# Gemeinsames Segment-Format: unterstützte Formate des Hauptvideos bleiben
+# erhalten (inkl. 10/12 Bit), alles andere wird auf yuv420p normalisiert.
+SEGMENT_PIX_FMTS = {"yuv420p", "yuv422p", "yuv444p", "nv12",
+                    "yuv420p10le", "yuv422p10le", "yuv444p10le",
+                    "yuv420p12le", "yuv422p12le", "yuv444p12le",
+                    "p010le", "p012le"}
+_LAYOUT_BY_CHANNELS = {1: "mono", 2: "stereo", 3: "2.1", 4: "4.0", 5: "5.0",
+                       6: "5.1", 7: "6.1", 8: "7.1"}
+
+
+def audio_layout(info):
+    """Kanal-Layout des Hauptvideos (z. B. „5.1(side)“) für Filtergraphen;
+    Fallback über die Kanalzahl, wenn ffprobe kein Layout liefert."""
+    layout = info.get("alayout") or ""
+    if layout and re.fullmatch(r"[0-9a-zA-Z.()]+", layout):
+        return layout
+    return _LAYOUT_BY_CHANNELS.get(info.get("ach") or 2, "stereo")
+
+
 def _segment_graph(info, marks, scale, segments, vlabel, insert_index, with_video=True):
     """Filtergraph für die Segmentfolge: Clips auf Format/FPS des Hauptvideos
     normalisieren (scale/pad/fps) und alles per concat aneinanderhängen.
@@ -447,9 +537,9 @@ def _segment_graph(info, marks, scale, segments, vlabel, insert_index, with_vide
     crop = active_crop(marks, info, scale)
     tw, th = (crop[2], crop[3]) if crop else (info["w"] & ~1, info["h"] & ~1)
     fps = info["fps"]
-    pix = info["pix_fmt"] if info["pix_fmt"] in ("yuv420p", "yuv422p", "yuv444p", "nv12") else "yuv420p"
+    pix = info["pix_fmt"] if info["pix_fmt"] in SEGMENT_PIX_FMTS else "yuv420p"
     sr = out_sample_rate(info)
-    layout = "mono" if info["ach"] == 1 else "stereo"
+    layout = audio_layout(info)
     mains = [s for s in segments if s[0] == "main"]
     vparts, aparts, vlabels, alabels = [], [], [], []
     if with_video and len(mains) > 1:
@@ -481,8 +571,14 @@ def _segment_graph(info, marks, scale, segments, vlabel, insert_index, with_vide
                     f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1,format={pix}[vseg{n}]")
                 vlabels.append(f"vseg{n}")
             if info["audio"]:
-                if ins.info["audio"]:
+                # Tonspur schon vor dem Insert-Bereich zu Ende: wie ohne Ton
+                # behandeln (leere Spur ließe sich nicht padden).
+                adur = ins.info.get("adur") or ins.info["dur"]
+                if ins.info["audio"] and ins.start < adur - 0.01:
+                    # Clip-Ton auf die Clip-Dauer padden/trimmen: eine kürzere
+                    # Tonspur darf die folgenden Segmente nicht verschieben.
                     aparts.append(f"[{idx}:a:0]atrim=start={ins.start:.3f}:end={ins.end:.3f},"
+                                  f"asetpts=PTS-STARTPTS,apad,atrim=0:{ins.duration:.3f},"
                                   f"asetpts=PTS-STARTPTS,aresample={sr},"
                                   f"aformat=sample_fmts=fltp:channel_layouts={layout}[aseg{n}]")
                 else:  # Clip ohne Ton: Stille in Clip-Länge, damit die Spur durchläuft
@@ -503,9 +599,11 @@ def _segment_graph(info, marks, scale, segments, vlabel, insert_index, with_vide
 
 
 def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, tmpdir=None, clips=None,
-                inserts=None):
+                inserts=None, overwrite=False):
     """tmpdir=None: nur planen/beschreiben, keine Dateien schreiben. clips: KI-Ausschnitte (plugins.AiClip).
-    inserts: Bibliotheks-Clips (library.Insert), die in die Timeline geschnitten werden."""
+    inserts: Bibliotheks-Clips (library.Insert), die in die Timeline geschnitten werden.
+    overwrite=True nur, wenn der Nutzer das Überschreiben von out bestätigt hat;
+    sonst weicht Plan.commit() einer vorhandenen Datei nummeriert aus."""
     dur = info["dur"]
     removed = removed_intervals(marks, dur)
     keep = keep_intervals(marks, dur)
@@ -518,13 +616,13 @@ def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, 
     loud = has_audio and loud_target is not None
     if not cutting and not has_vfx and not loud and not inserts:
         raise ValueError("Es ist noch nichts markiert.")
-    plan = Plan()
+    plan = Plan(out, overwrite=overwrite)
     plan.reencode = has_vfx or (cutting and exact) or bool(inserts)
     ext = os.path.splitext(out)[1].lower()
     tail = ["-map_metadata", "0"]
     if ext in (".mp4", ".m4v", ".mov"):
         tail += ["-movflags", "+faststart"]
-    tail += ["-progress", "pipe:1", "-nostats", out]
+    tail += ["-progress", "pipe:1", "-nostats"]  # Ziel hängt final() als Temp-Datei an
     base = [FFMPEG, "-hide_banner", "-nostdin", "-y"]
     vname = CODEC_NAME.get(info["vcodec"], info["vcodec"].upper())
 
@@ -552,11 +650,12 @@ def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, 
             args = base + inp + ["-map", "0:v:0"] + (["-map", "0:a:0"] if has_audio else []) + ["-c:v", "copy"]
             if has_audio:
                 if loud:
-                    args += ["-af", f"{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)}"]
+                    args += ["-af", f"{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)},"
+                                    f"aformat=channel_layouts={audio_layout(info)}"]
                     args += audio_encode_args(info)
                 else:
                     args += ["-c:a", "copy"]
-            return args + ["-avoid_negative_ts", "make_zero"] + tail
+            return args + ["-avoid_negative_ts", "make_zero"] + tail + [plan._reserve_tmp()]
 
         plan.final = final
         s = f"Video ({vname}) wird verlustfrei übernommen."
@@ -608,7 +707,8 @@ def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, 
     def final(meas):
         ap, al = list(aparts), alabel
         if loud:
-            ap.append(f"[{al}]{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)}[aout]")
+            ap.append(f"[{al}]{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)},"
+                      f"aformat=channel_layouts={audio_layout(info)}[aout]")
             al = "aout"
         args = base + ["-i", path] + ai_args + ins_args + ["-filter_complex", ";".join(vparts + ap),
                                                            "-map", f"[{vlabel}]"]
@@ -617,7 +717,7 @@ def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, 
         args += venc
         if has_audio:
             args += audio_encode_args(info) if ap else ["-c:a", "copy"]
-        return args + tail
+        return args + tail + [plan._reserve_tmp()]
 
     plan.final = final
     br = f"{info['vbitrate'] / 1e6:.1f}".replace(".", ",")

@@ -321,6 +321,9 @@ class BatchLoudnormDialog(QDialog):
         self.items = []
         self.job = None
         self._queue = []
+        self._steps = []
+        self._current = None
+        self._results = []
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel("Videos auswählen – die Lautheit wird zweistufig gemessen und auf den "
                              "Zielwert gebracht. Das Bild wird verlustfrei kopiert, nur der Ton neu kodiert."))
@@ -364,7 +367,7 @@ class BatchLoudnormDialog(QDialog):
         self.btn_start.setEnabled(False)
         self.btn_close = bb.addButton("Schließen", QDialogButtonBox.RejectRole)
         self.btn_start.clicked.connect(self._start)
-        bb.rejected.connect(self._close)
+        bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
     def _add(self):
@@ -387,10 +390,13 @@ class BatchLoudnormDialog(QDialog):
         if d:
             self.outdir.setText(d)
 
-    def _refresh(self):
+    def _refresh(self, status=True):
+        """Button-State aktualisieren; status=False lässt einen gesetzten
+        Abschluss-/Abbruchbericht stehen statt ihn zu überschreiben."""
         self.btn_start.setEnabled(bool(self.paths) and self.job is None)
-        self.status.setText(f"{len(self.paths)} Video(s) ausgewählt. Ausgabe mit Suffix „_normalisiert“."
-                            if self.paths else "Noch keine Videos ausgewählt.")
+        if status:
+            self.status.setText(f"{len(self.paths)} Video(s) ausgewählt. Ausgabe mit Suffix „_normalisiert“."
+                                if self.paths else "Noch keine Videos ausgewählt.")
 
     def _start(self):
         from . import batch
@@ -416,7 +422,7 @@ class BatchLoudnormDialog(QDialog):
             self.job = None
             self.progress.setVisible(False)
             self.status.setText("Fertig.\n" + "\n".join(self._results))
-            self._refresh()
+            self._refresh(status=False)
             return
         item = self._queue.pop(0)
         self._current = item
@@ -424,14 +430,28 @@ class BatchLoudnormDialog(QDialog):
         self._step()
 
     def _step(self):
+        from . import batch
         from .jobs import Job
         if not self._steps:
-            self._results.append(f"{self._current.name}: fertig → {self._current.out}")
+            try:
+                batch.commit(self._current)  # Temp-Datei ohne Überschreiben ans Ziel
+            except OSError as e:
+                batch.discard(self._current)
+                self._results.append(f"{self._current.name}: FEHLER ({e})")
+            else:
+                self._results.append(f"{self._current.name}: fertig → {self._current.out}")
             self._next()
             return
         label, args, total = self._steps.pop(0)
         if callable(args):
-            args = args(self._prev_log)
+            try:
+                args = args(self._prev_log)
+            except OSError as e:  # z. B. Temp-Datei im Zielordner nicht anlegbar
+                batch.discard(self._current)
+                self._results.append(f"{self._current.name}: FEHLER ({e})")
+                self._steps = []
+                self._next()
+                return
         self.status.setText(label)
         self.progress.setValue(0)
         self.job = Job(args, total, self)
@@ -440,13 +460,17 @@ class BatchLoudnormDialog(QDialog):
         self.job.start()
 
     def _step_done(self, ok, log, canceled):
+        from . import batch
         self.job = None
         if canceled:
+            batch.discard(self._current)
+            self._queue, self._steps = [], []
             self.status.setText("Abgebrochen.")
             self.progress.setVisible(False)
-            self._refresh()
+            self._refresh(status=False)
             return
         if not ok:
+            batch.discard(self._current)
             self._results.append(f"{self._current.name}: FEHLER")
             self._steps = []
             self._next()
@@ -454,10 +478,21 @@ class BatchLoudnormDialog(QDialog):
         self._prev_log = log
         self._step()
 
-    def _close(self):
+    def _stop(self):
+        """Queue leeren und laufenden Job abbrechen (alle Schließwege)."""
+        self._queue, self._steps = [], []
         if self.job:
             self.job.cancel()
-        self.reject()
+
+    def reject(self):
+        # Escape, Schließen-Button und Fenster-X landen hier bzw. in
+        # closeEvent – der Job darf nicht unsichtbar weiterlaufen.
+        self._stop()
+        super().reject()
+
+    def closeEvent(self, ev):
+        self._stop()
+        super().closeEvent(ev)
 
 
 class OverlayCandidatesDialog(QDialog):

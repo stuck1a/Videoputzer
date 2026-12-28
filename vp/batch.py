@@ -69,8 +69,23 @@ def plan_batch(paths, outdir, target):
 
 
 def steps_for(item):
-    """Job-Schritte (Label, Argumente/Callable, Dauer) für ein BatchItem."""
+    """Job-Schritte (Label, Argumente/Callable, Dauer) für ein BatchItem.
+    ffmpeg schreibt in eine Temp-Datei; danach commit() bzw. bei
+    Abbruch/Fehler discard() aufrufen."""
     steps = [(f"{item.name}: Lautstärke wird gemessen …", item.plan.analysis, item.total),
              (f"{item.name}: wird geschrieben …",
               lambda log, plan=item.plan: plan.final(media.parse_loudnorm(log)), item.total)]
     return steps
+
+
+def commit(item):
+    """Fertiges Ergebnis ohne Überschreiben an den Zielpfad bringen;
+    eine spät angelegte Datei dort bleibt stehen, item.out weicht aus."""
+    item.out = item.plan.commit()
+    return item.out
+
+
+def discard(item):
+    """Temp-Datei eines abgebrochenen/fehlgeschlagenen Items entfernen."""
+    if item and item.plan:
+        item.plan.cleanup()

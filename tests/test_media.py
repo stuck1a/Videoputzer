@@ -33,6 +33,7 @@ def run_plan(plan):
         assert meas, "keine loudnorm-Messwerte"
     r = subprocess.run(plan.final(meas), capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-3000:]
+    return plan.commit()  # tatsächlicher Zielpfad (weicht Kollisionen aus)
 
 
 def lufs(p):
@@ -56,9 +57,11 @@ for src in (make("h264", "libx264", "aac", ".mp4"), make("hevc", "libx265", "lib
     for name, (marks, loud, exact) in cases.items():
         method = "blur" if "blur" in name else "delogo"
         out = os.path.join(TMP, f"out_{info['vcodec']}_{name}{info['ext']}")
+        if os.path.exists(out):
+            os.remove(out)  # Commit überschreibt nie, sonst nummeriert er weiter
         try:
             plan = vp.plan_export(src, out, info, marks, method, loud, (1.0, 1.0), kfs, exact, tmpdir=TMP)
-            run_plan(plan)
+            out = run_plan(plan)
             o = vp.probe(out)
             line = (f"{name:12} ok  {o['vcodec']}/{o['acodec']} {o['w']}x{o['h']} {o['dur']:.2f}s "
                     f"(erw. {plan.total:.2f}) {os.path.getsize(out)//1024} KB  reenc={plan.reencode}")
