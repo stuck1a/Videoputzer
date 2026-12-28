@@ -1,4 +1,4 @@
-"""Dialoge: Markierung bearbeiten, Vorschau, Hilfe."""
+"""Dialoge: Markierung bearbeiten, Vorschau, Hilfe, Batch, Overlay-Suche, Bibliothek."""
 from PySide6.QtCore import Qt, QUrl, Signal, QRectF, QSizeF
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
@@ -6,10 +6,11 @@ from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QDialogButtonBox, QPushButton, QSpinBox, QLabel,
     QTextBrowser, QComboBox, QButtonGroup, QMessageBox, QWidget, QGraphicsView, QGraphicsScene,
+    QListWidget, QListWidgetItem, QProgressBar, QFileDialog,
 )
 
 from .media import KIND_LABEL, fmt_time
-from .widgets import TimeSpin
+from .widgets import TimeSpin, Switch
 
 
 class PlainVideoView(QGraphicsView):
@@ -234,6 +235,17 @@ Umgebung auf, <b>Unschärfe</b> macht unscharf, <b>Schwarz</b> legt einen Balken
 Einblendung wird automatisch ein Sicherheitsrand von 0,3 s mitbehandelt.</p>
 <p><b>KI</b> erscheint als vierte Art, wenn das Plugin <i>KI-Retusche (ProPainter)</i> installiert und aktiv ist (Puzzle-Symbol oben rechts). Die KI übernimmt verdeckte Bildteile aus den Bildern davor und danach – ideal für Logos und Banner über bewegtem Bild, aber deutlich langsamer. Berechnete Stellen werden zwischengespeichert, Vorschau und Export rechnen dieselbe Stelle also nicht doppelt. <b>KI schnell</b> (Plugin <i>LaMa</i>) füllt jedes Bild einzeln – deutlich schneller, bei bewegtem Hintergrund aber weniger ruhig.</p>
 <p><b>Vorschau</b> (P) rendert ein paar Sekunden um die ausgewählte Einblendung zum Vorher/Nachher-Vergleich.</p>
+<p><b>Einblendungen suchen</b> durchsucht das Video ohne KI nach weiteren statischen, kontrastreichen
+Bereichen (Logos, Wasserzeichen, Banner) und schlägt sie als Markierungen vor. Du entscheidest pro
+Vorschlag, ob er übernommen wird. Bei ruhigem Hintergrund findet die Suche bewusst nichts.</p>
+<h3>Bibliothek</h3>
+<p>Rechts unter <b>Bibliothek</b> lassen sich weitere Videos ins Projekt laden. Per Doppelklick stellst du
+In- und Out-Punkt ein, <b>An Position einfügen</b> schneidet den Clip an der Abspielposition in die
+Timeline. Beim Export wird er auf Format und Bildrate des Hauptvideos normalisiert.</p>
+<h3>Batch-Lautstärke</h3>
+<p><b>Batch-Lautstärke</b> oben normalisiert mehrere Videos nacheinander auf eine Ziel-Lautheit
+(EBU R128, ohne KI). Das Bild wird verlustfrei kopiert, die Ausgaben landen mit Suffix
+„_normalisiert“ im Zielordner.</p>
 <h3>Schneiden</h3>
 <ul>
 <li><b>I</b>: Intro endet hier (alles davor fällt weg)</li>
@@ -295,3 +307,261 @@ class HelpDialog(QDialog):
         bb.button(QDialogButtonBox.Close).setText("Schließen")
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+
+
+class BatchLoudnormDialog(QDialog):
+    """Mehrere Videos auf eine Ziel-Lautheit normalisieren (ohne KI)."""
+
+    def __init__(self, parent, loudness, target, start_dir, video_filter):
+        super().__init__(parent)
+        self.setWindowTitle("Batch: Lautstärke normalisieren")
+        self.resize(640, 520)
+        self.video_filter = video_filter
+        self.paths = []
+        self.items = []
+        self.job = None
+        self._queue = []
+        self._steps = []
+        self._current = None
+        self._results = []
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Videos auswählen – die Lautheit wird zweistufig gemessen und auf den "
+                             "Zielwert gebracht. Das Bild wird verlustfrei kopiert, nur der Ton neu kodiert."))
+        self.list = QListWidget()
+        lay.addWidget(self.list, 1)
+        row = QHBoxLayout()
+        b_add = QPushButton("Videos hinzufügen …")
+        b_add.clicked.connect(self._add)
+        b_del = QPushButton("Ausgewählte entfernen")
+        b_del.clicked.connect(self._remove)
+        row.addWidget(b_add)
+        row.addWidget(b_del)
+        row.addStretch()
+        lay.addLayout(row)
+        form = QFormLayout()
+        self.target = QComboBox()
+        for val, text in loudness:
+            self.target.addItem(text, val)
+        self.target.setCurrentIndex(max(0, self.target.findData(target)))
+        form.addRow("Ziel-Lautheit", self.target)
+        out_row = QWidget()
+        oh = QHBoxLayout(out_row)
+        oh.setContentsMargins(0, 0, 0, 0)
+        self.outdir = QLabel(start_dir)
+        self.outdir.setWordWrap(True)
+        b_out = QPushButton("Zielordner …")
+        b_out.clicked.connect(self._pick_outdir)
+        oh.addWidget(self.outdir, 1)
+        oh.addWidget(b_out)
+        form.addRow("Zielordner", out_row)
+        lay.addLayout(form)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setVisible(False)
+        lay.addWidget(self.progress)
+        self.status = QLabel("Noch keine Videos ausgewählt.")
+        self.status.setWordWrap(True)
+        lay.addWidget(self.status)
+        bb = QDialogButtonBox()
+        self.btn_start = bb.addButton("Normalisieren", QDialogButtonBox.AcceptRole)
+        self.btn_start.setEnabled(False)
+        self.btn_close = bb.addButton("Schließen", QDialogButtonBox.RejectRole)
+        self.btn_start.clicked.connect(self._start)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _add(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Videos für Batch auswählen",
+                                                self.outdir.text(), self.video_filter)
+        for p in paths:
+            if p not in self.paths:
+                self.paths.append(p)
+                self.list.addItem(p)
+        self._refresh()
+
+    def _remove(self):
+        for item in self.list.selectedItems():
+            self.paths.remove(item.text())
+            self.list.takeItem(self.list.row(item))
+        self._refresh()
+
+    def _pick_outdir(self):
+        d = QFileDialog.getExistingDirectory(self, "Zielordner wählen", self.outdir.text())
+        if d:
+            self.outdir.setText(d)
+
+    def _refresh(self, status=True):
+        """Button-State aktualisieren; status=False lässt einen gesetzten
+        Abschluss-/Abbruchbericht stehen statt ihn zu überschreiben."""
+        self.btn_start.setEnabled(bool(self.paths) and self.job is None)
+        if status:
+            self.status.setText(f"{len(self.paths)} Video(s) ausgewählt. Ausgabe mit Suffix „_normalisiert“."
+                                if self.paths else "Noch keine Videos ausgewählt.")
+
+    def _start(self):
+        from . import batch
+        self.items = batch.plan_batch(self.paths, self.outdir.text(), self.target.currentData())
+        self._queue = []
+        self._results = []
+        for item in self.items:
+            if item.skip:
+                self._results.append(f"{item.name}: übersprungen ({item.skip})")
+            else:
+                self._queue.append(item)
+        if not self._queue:
+            self.status.setText("\n".join(self._results) or "Nichts zu tun.")
+            return
+        self.btn_start.setEnabled(False)
+        self.progress.setVisible(True)
+        self._next()
+
+    def _next(self):
+        from . import batch
+        from .jobs import Job
+        if not self._queue:
+            self.job = None
+            self.progress.setVisible(False)
+            self.status.setText("Fertig.\n" + "\n".join(self._results))
+            self._refresh(status=False)
+            return
+        item = self._queue.pop(0)
+        self._current = item
+        self._steps = batch.steps_for(item)
+        self._step()
+
+    def _step(self):
+        from . import batch
+        from .jobs import Job
+        if not self._steps:
+            try:
+                batch.commit(self._current)  # Temp-Datei ohne Überschreiben ans Ziel
+            except OSError as e:
+                batch.discard(self._current)
+                self._results.append(f"{self._current.name}: FEHLER ({e})")
+            else:
+                self._results.append(f"{self._current.name}: fertig → {self._current.out}")
+            self._next()
+            return
+        label, args, total = self._steps.pop(0)
+        if callable(args):
+            try:
+                args = args(self._prev_log)
+            except OSError as e:  # z. B. Temp-Datei im Zielordner nicht anlegbar
+                batch.discard(self._current)
+                self._results.append(f"{self._current.name}: FEHLER ({e})")
+                self._steps = []
+                self._next()
+                return
+        self.status.setText(label)
+        self.progress.setValue(0)
+        self.job = Job(args, total, self)
+        self.job.progress.connect(lambda f: self.progress.setValue(int(f * 1000)))
+        self.job.done.connect(self._step_done)
+        self.job.start()
+
+    def _step_done(self, ok, log, canceled):
+        from . import batch
+        self.job = None
+        if canceled:
+            batch.discard(self._current)
+            self._queue, self._steps = [], []
+            self.status.setText("Abgebrochen.")
+            self.progress.setVisible(False)
+            self._refresh(status=False)
+            return
+        if not ok:
+            batch.discard(self._current)
+            self._results.append(f"{self._current.name}: FEHLER")
+            self._steps = []
+            self._next()
+            return
+        self._prev_log = log
+        self._step()
+
+    def _stop(self):
+        """Queue leeren und laufenden Job abbrechen (alle Schließwege)."""
+        self._queue, self._steps = [], []
+        if self.job:
+            self.job.cancel()
+
+    def reject(self):
+        # Escape, Schließen-Button und Fenster-X landen hier bzw. in
+        # closeEvent – der Job darf nicht unsichtbar weiterlaufen.
+        self._stop()
+        super().reject()
+
+    def closeEvent(self, ev):
+        self._stop()
+        super().closeEvent(ev)
+
+
+class OverlayCandidatesDialog(QDialog):
+    """Vorschläge der Overlay-Suche (ohne KI) übernehmen oder verwerfen."""
+
+    def __init__(self, parent, candidates):
+        super().__init__(parent)
+        self.setWindowTitle("Gefundene Einblendungen")
+        self.resize(560, 420)
+        self.candidates = candidates
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Statische, kontrastreiche Bereiche über bewegtem Bild – ohne KI gefunden. "
+                             "Bitte prüfen: Übernommene Vorschläge werden normale Einblendungs-Markierungen."))
+        self.list = QListWidget()
+        for c in candidates:
+            x, y, w, h = c.rect
+            item = QListWidgetItem(f"{fmt_time(c.start)} – {fmt_time(c.end)}   ·   {w}×{h} ab {x}, {y}"
+                                   f"   ·   Sicherheit {int(c.score * 100)} %")
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+            self.list.addItem(item)
+        lay.addWidget(self.list, 1)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Ausgewählte übernehmen")
+        bb.button(QDialogButtonBox.Cancel).setText("Verwerfen")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def selected(self):
+        return [c for i, c in enumerate(self.candidates)
+                if self.list.item(i).checkState() == Qt.Checked]
+
+
+class LibraryClipDialog(QDialog):
+    """In-/Out-Punkt und Einfügeposition eines Bibliotheks-Clips (vorbefüllt)."""
+
+    def __init__(self, parent, clip, clip_info, main_dur, main_fps, now):
+        super().__init__(parent)
+        self.setWindowTitle(f"Bibliotheks-Clip: {clip.display}")
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        lay.addLayout(form)
+        fps = clip_info["fps"] or 25.0
+        self.start = TimeSpin(clip_info["dur"], fps)
+        self.start.setValue(clip.start)
+        form.addRow("Clip-Start (In)", self.start)
+        self.end = TimeSpin(clip_info["dur"], fps)
+        self.end.setValue(clip.end if clip.end is not None else clip_info["dur"])
+        form.addRow("Clip-Ende (Out)", self.end)
+        self.inserted = Switch("In die Timeline einfügen")
+        self.inserted.setChecked(clip.at is not None)
+        form.addRow("", self.inserted)
+        self.at = TimeSpin(main_dur, main_fps)
+        self.at.setValue(clip.at if clip.at is not None else now)
+        self.at.setEnabled(self.inserted.isChecked())
+        self.inserted.toggled.connect(self.at.setEnabled)
+        form.addRow("Einfügen bei (Hauptvideo)", self.at)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Cancel).setText("Abbrechen")
+        bb.accepted.connect(self._check)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _check(self):
+        if self.end.value() - self.start.value() < 0.04:
+            QMessageBox.warning(self, self.windowTitle(), "Das Clip-Ende muss nach dem Clip-Start liegen.")
+            return
+        self.accept()
+
+    def values(self):
+        return self.start.value(), self.end.value(), (self.at.value() if self.inserted.isChecked() else None)

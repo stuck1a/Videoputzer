@@ -1,11 +1,15 @@
 """ffprobe/ffmpeg-Hilfen und Exportplanung."""
 import bisect
+import ctypes
+import errno
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from typing import Optional
 
@@ -151,6 +155,8 @@ def probe(path):
         "audio": a is not None,
         "acodec": a.get("codec_name", "") if a else "", "abitrate": abr,
         "asr": _int(a.get("sample_rate")) if a else 0, "ach": _int(a.get("channels")) if a else 0,
+        "alayout": (a.get("channel_layout") or "") if a else "",
+        "adur": float(a.get("duration") or 0) if a else 0.0,
     }
 
 
@@ -405,16 +411,217 @@ def parse_loudnorm(stderr):
 
 # --------------------------------------------------------------------------- Exportplan
 
+def file_identity(path):
+    """Identität einer vorhandenen regulären Datei (Gerät, Inode, Größe,
+    mtime) oder None. Damit lässt sich prüfen, ob am Zielpfad noch genau
+    die Datei liegt, deren Überschreiben der Nutzer bestätigt hat – eine
+    erst danach angelegte oder ersetzte Datei hat eine andere Identität.
+    Allein die Prüfung vor einem os.replace wäre aber ein TOCTOU-Fenster;
+    commit() sichert die tatsächlich verdrängte Datei deshalb erst per
+    No-Clobber-Verschiebung und verifiziert ihre Identität an der
+    Sicherung, statt sich auf die Vorab-Prüfung zu verlassen."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _rename_noreplace(src, dst):
+    """src atomar nach dst verschieben, ohne eine vorhandene Datei zu
+    ersetzen – auch nicht eine, die erst im selben Moment an dst
+    auftaucht. FileExistsError, wenn dst existiert; OSError (z. B.
+    ENOSYS/EINVAL), wenn Plattform/Dateisystem das nicht kann. Aufrufer
+    müssen dann fail-closed ausweichen statt zu ersetzen."""
+    if os.name == "nt":
+        os.rename(src, dst)  # Windows: schlägt fehl statt zu ersetzen
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux"):
+        # renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)
+        nr = {"x86_64": 316, "aarch64": 276, "i386": 353, "armv7l": 382}.get(os.uname().machine)
+        if nr is None:
+            raise OSError(errno.ENOSYS, "renameat2 auf dieser Architektur unbekannt", src, dst)
+        ret = libc.syscall(nr, -100, os.fsencode(src), -100, os.fsencode(dst), 1)
+    elif sys.platform == "darwin":
+        ret = libc.renamex_np(os.fsencode(src), os.fsencode(dst), 0x00000004)  # RENAME_EXCL
+    else:
+        raise OSError(errno.ENOSYS, "No-Clobber-Rename auf dieser Plattform unbekannt", src, dst)
+    if ret != 0:
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err), src, dst)
+        raise OSError(err, os.strerror(err), src, dst)
+
+
+def _place_noreplace(tmp, cand):
+    """Eigene Temp-Datei ohne Überschreiben an cand bringen.
+    FileExistsError, wenn cand (inzwischen) existiert; andere OSError
+    lassen tmp registriert, damit cleanup() sie entfernen kann.
+    Liefert True, wenn tmp verbraucht/entfernt ist, und False, wenn
+    nach erfolgreichem Hardlink ein eigener Temp-Rest übrig bleibt –
+    der Aufrufer muss tmp dann für cleanup() registriert lassen.
+    Geht weder No-Clobber-Rename noch Hardlink, wird sauber mit
+    OSError abgebrochen statt per Kopie zu platzieren: Eine Kopie in
+    eine exklusiv angelegte Datei ließe sich im Fehlerfall nur per
+    Check-then-Delete aufräumen, was eine im Race-Fenster
+    ausgetauschte fremde Datei löschen könnte (fail-closed)."""
+    try:
+        _rename_noreplace(tmp, cand)
+        return True
+    except FileExistsError:
+        raise
+    except OSError:
+        pass  # Dateisystem ohne No-Clobber-Rename (z. B. exFAT): Hardlink versuchen
+    try:
+        os.link(tmp, cand)  # atomar, schlägt fehl statt zu überschreiben
+    except FileExistsError:
+        raise
+    except OSError as e:
+        raise OSError(
+            e.errno or errno.EPERM,
+            "Die Datei kann auf diesem Dateisystem nicht sicher ohne "
+            "Überschreiben angelegt werden (weder No-Clobber-Rename noch "
+            "Hardlink möglich); der Export wurde abgebrochen, vorhandene "
+            "Dateien bleiben unangetastet",
+            cand,
+        ) from e
+    try:
+        os.remove(tmp)
+        return True
+    except OSError:
+        return False  # Ziel steht; Temp-Rest bleibt für cleanup() registriert
+
+
 class Plan:
-    def __init__(self):
+    """Exportplan. ffmpeg schreibt immer in eine exklusiv reservierte
+    Temp-Datei im Zielordner; erst commit() bringt sie auf den Zielpfad.
+    Ohne bestätigtes Überschreiben weicht commit() einer vorhandenen
+    Datei nummeriert aus und überschreibt nie etwas.
+
+    Bestätigtes Überschreiben (overwrite=True mit overwrite_identity =
+    Identität genau der bestätigten Datei) läuft mit abgesicherter
+    Sicherung: Die Datei am Zielpfad wird per No-Clobber-Rename in eine
+    eindeutige Sicherung (name_sicherung.ext, ggf. nummeriert)
+    verschoben und ihre Identität dort verifiziert. Stimmt sie, kommt
+    der Export No-Clobber an den Zielpfad und die Sicherung bleibt
+    erhalten (self.backup). Stimmt sie nicht – die bestätigte Datei
+    wurde im Race-Fenster durch eine unbekannte ersetzt –, wird die
+    unbekannte Datei verifiziert an den Zielpfad zurückgestellt (oder,
+    falls dort inzwischen wieder etwas liegt, als Sicherung erhalten)
+    und der Export weicht nummeriert aus. Eine unbekannte Datei wird
+    nie gelöscht. Kann das Dateisystem kein No-Clobber-Rename oder ist
+    die Zieldatei gesperrt, bleibt sie unangetastet und der Export
+    weicht nummeriert aus; geht auch kein Hardlink, bricht commit()
+    mit OSError ab statt zu kopieren (fail-closed). overwrite=True ohne Identität
+    bestätigt keine konkrete Datei und überschreibt deshalb nichts."""
+
+    def __init__(self, out="", overwrite=False, overwrite_identity=None):
         self.analysis = None   # ffmpeg-Argumente der Lautheitsmessung oder None
-        self.final = None      # fn(messwerte) -> ffmpeg-Argumente
+        self.final = None      # fn(messwerte) -> ffmpeg-Argumente (schreibt in die Temp-Datei)
         self.total = 0.0       # Dauer des Ergebnisses
         self.summary = ""
         self.reencode = False
         self.mode = ""         # kurze Beschreibung für die Ergebnis-Übersicht
         self.note = ""         # Hinweis zur Schnittgenauigkeit
         self.size = 0          # geschätzte Dateigröße in Byte
+        self.out = out         # gewünschter Zielpfad; nach commit() der tatsächliche
+        self.overwrite = overwrite
+        self.overwrite_identity = overwrite_identity
+        self.backup = None     # Sicherung der verdrängten Datei, falls angelegt
+        self._tmp = None       # Temp-Datei des laufenden final()-Laufs
+
+    def _reserve_tmp(self):
+        """Exklusive Temp-Datei im Zielordner anlegen (ffmpeg überschreibt
+        nur diese eigene Datei) und ihren Pfad liefern."""
+        self.cleanup()
+        directory = os.path.dirname(os.path.abspath(self.out))
+        base, ext = os.path.splitext(os.path.basename(self.out))
+        fd, self._tmp = tempfile.mkstemp(prefix=f".{base[:60]}.videoputzer-", suffix=ext, dir=directory)
+        os.close(fd)
+        return self._tmp
+
+    def _move_to_backup(self):
+        """Datei am Zielpfad No-Clobber in eine eindeutige Sicherung
+        verschieben und deren Pfad liefern. None, wenn das nicht sicher
+        geht (Datei weg, gesperrt, Dateisystem ohne No-Clobber-Rename) –
+        dann bleibt der Zielpfad unangetastet."""
+        base, ext = os.path.splitext(self.out)
+        for n in range(1, 1000):
+            cand = f"{base}_sicherung{ext}" if n == 1 else f"{base}_sicherung_{n}{ext}"
+            try:
+                _rename_noreplace(self.out, cand)
+                return cand
+            except FileExistsError:
+                continue  # Sicherungsname belegt: nächsten nehmen
+            except OSError:
+                return None
+        return None
+
+    def commit(self):
+        """Fertige Temp-Datei an den Zielpfad bringen (siehe Klassen-
+        Docstring). Liefert den tatsächlichen Zielpfad (ggf. nummeriert
+        ausgewichen); self.backup nennt eine erhaltene Sicherung.
+        Schlägt das Commit fehl, bleibt die Temp-Datei registriert,
+        damit cleanup() sie noch entfernen kann."""
+        if not self._tmp:
+            return self.out
+        tmp = self._tmp
+        # Vorab-Prüfung nur für den Normalfall (schon ersetzte Datei gar
+        # erst nicht anfassen); die Sicherheit kommt aus Sicherung +
+        # Verifikation unten, nicht aus dieser Prüfung.
+        if (self.overwrite and self.overwrite_identity is not None
+                and file_identity(self.out) == self.overwrite_identity):
+            backup = self._move_to_backup()
+            if backup is not None:
+                if file_identity(backup) == self.overwrite_identity:
+                    # Genau die bestätigte Datei verdrängt; Sicherung bleibt.
+                    self.backup = backup
+                    try:
+                        placed = _place_noreplace(tmp, self.out)
+                    except FileExistsError:
+                        pass  # neue unbekannte Datei am Ziel: unten nummeriert ausweichen
+                    except OSError:
+                        pass  # Sicherung erhalten; unten nummeriert versuchen / Fehler melden
+                    else:
+                        if placed:
+                            self._tmp = None
+                        # sonst: eigener Temp-Rest bleibt für cleanup() registriert
+                        return self.out
+                else:
+                    # Unbekannte Datei im Race-Fenster verdrängt: verifiziert
+                    # zurückstellen, sonst als Sicherung erhalten – nie löschen.
+                    try:
+                        _rename_noreplace(backup, self.out)
+                    except OSError:
+                        self.backup = backup
+        # Kein (mehr) bestätigtes Überschreiben: vorhandener Datei ausweichen.
+        base, ext = os.path.splitext(self.out)
+        cand, n = self.out, 2
+        while True:
+            try:
+                placed = _place_noreplace(tmp, cand)
+            except FileExistsError:
+                cand = f"{base}_{n}{ext}"
+                n += 1
+                continue
+            if placed:
+                self._tmp = None
+            # sonst: eigener Temp-Rest bleibt für cleanup() registriert
+            self.out = cand
+            return cand
+
+    def cleanup(self):
+        """Temp-Datei eines abgebrochenen/fehlgeschlagenen Laufs entfernen.
+        Eine angelegte Sicherung bleibt bewusst erhalten."""
+        if self._tmp:
+            try:
+                os.remove(self._tmp)
+            except OSError:
+                pass
+            self._tmp = None
 
 
 def _concat_list(path, segs, start, listfile):
@@ -434,26 +641,132 @@ def _ai_inputs(clips, first):
     return args, ai
 
 
-def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, tmpdir=None, clips=None):
-    """tmpdir=None: nur planen/beschreiben, keine Dateien schreiben. clips: KI-Ausschnitte (plugins.AiClip)."""
+def _insert_segments(keep, inserts):
+    """Segmentfolge Hauptvideo/Bibliotheks-Clips (siehe vp.library.build_timeline)."""
+    from .library import build_timeline
+    return build_timeline(keep, inserts)
+
+
+# Gemeinsames Segment-Format: unterstützte Formate des Hauptvideos bleiben
+# erhalten (inkl. 10/12 Bit), alles andere wird auf yuv420p normalisiert.
+SEGMENT_PIX_FMTS = {"yuv420p", "yuv422p", "yuv444p", "nv12",
+                    "yuv420p10le", "yuv422p10le", "yuv444p10le",
+                    "yuv420p12le", "yuv422p12le", "yuv444p12le",
+                    "p010le", "p012le"}
+_LAYOUT_BY_CHANNELS = {1: "mono", 2: "stereo", 3: "2.1", 4: "4.0", 5: "5.0",
+                       6: "5.1", 7: "6.1", 8: "7.1"}
+
+
+def audio_layout(info):
+    """Kanal-Layout des Hauptvideos (z. B. „5.1(side)“) für Filtergraphen;
+    Fallback über die Kanalzahl, wenn ffprobe kein Layout liefert."""
+    layout = info.get("alayout") or ""
+    if layout and re.fullmatch(r"[0-9a-zA-Z.()]+", layout):
+        return layout
+    return _LAYOUT_BY_CHANNELS.get(info.get("ach") or 2, "stereo")
+
+
+def _segment_graph(info, marks, scale, segments, vlabel, insert_index, with_video=True):
+    """Filtergraph für die Segmentfolge: Clips auf Format/FPS des Hauptvideos
+    normalisieren (scale/pad/fps) und alles per concat aneinanderhängen.
+    insert_index: id(Insert) -> ffmpeg-Eingangsindex. Liefert (vparts, vlabel, aparts, alabel)."""
+    crop = active_crop(marks, info, scale)
+    tw, th = (crop[2], crop[3]) if crop else (info["w"] & ~1, info["h"] & ~1)
+    fps = info["fps"]
+    pix = info["pix_fmt"] if info["pix_fmt"] in SEGMENT_PIX_FMTS else "yuv420p"
+    sr = out_sample_rate(info)
+    layout = audio_layout(info)
+    mains = [s for s in segments if s[0] == "main"]
+    vparts, aparts, vlabels, alabels = [], [], [], []
+    if with_video and len(mains) > 1:
+        vparts.append(f"[{vlabel}]split={len(mains)}" + "".join(f"[ms{i}]" for i in range(len(mains))))
+    if info["audio"] and len(mains) > 1:
+        aparts.append(f"[0:a:0]asplit={len(mains)}" + "".join(f"[as{i}]" for i in range(len(mains))))
+    mi = 0
+    for n, seg in enumerate(segments):
+        if seg[0] == "main":
+            _, a, b = seg
+            src = f"ms{mi}" if len(mains) > 1 else vlabel
+            if with_video:
+                vparts.append(f"[{src}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS,"
+                              f"fps={fps:.6f},setsar=1,format={pix}[vseg{n}]")
+                vlabels.append(f"vseg{n}")
+            if info["audio"]:
+                asrc = f"as{mi}" if len(mains) > 1 else "0:a:0"
+                aparts.append(f"[{asrc}]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS,"
+                              f"aresample={sr},aformat=sample_fmts=fltp:channel_layouts={layout}[aseg{n}]")
+                alabels.append(f"aseg{n}")
+            mi += 1
+        else:
+            ins = seg[1]
+            idx = insert_index[id(ins)]
+            if with_video:
+                vparts.append(
+                    f"[{idx}:v:0]trim=start={ins.start:.3f}:end={ins.end:.3f},setpts=PTS-STARTPTS,"
+                    f"fps={fps:.6f},scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+                    f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1,format={pix}[vseg{n}]")
+                vlabels.append(f"vseg{n}")
+            if info["audio"]:
+                if ins.info["audio"]:
+                    # Clip-Ton über eine Stille-Basis in Clip-Länge mischen:
+                    # Endet die Tonspur vor dem Insert-Bereich (oder ist ihre
+                    # Dauer unbekannt, adur=0 z. B. bei MKV), liefert atrim
+                    # keine Frames – apad allein ließe ffmpeg dann mit
+                    # „Invalid data“ abbrechen, die Stille-Basis trägt das
+                    # Segment. Vorhandener Ton bleibt unverändert erhalten.
+                    aparts.append(f"anullsrc=channel_layout={layout}:sample_rate={sr},"
+                                  f"atrim=0:{ins.duration:.3f},asetpts=PTS-STARTPTS[sil{n}]")
+                    aparts.append(f"[{idx}:a:0]atrim=start={ins.start:.3f}:end={ins.end:.3f},"
+                                  f"asetpts=PTS-STARTPTS,aresample={sr},"
+                                  f"aformat=sample_fmts=fltp:channel_layouts={layout}[clip{n}]")
+                    aparts.append(f"[sil{n}][clip{n}]amix=inputs=2:duration=first"
+                                  f":dropout_transition=0:normalize=0,"
+                                  f"atrim=0:{ins.duration:.3f},asetpts=PTS-STARTPTS,"
+                                  f"aresample={sr},aformat=sample_fmts=fltp:channel_layouts={layout}[aseg{n}]")
+                else:  # Clip ohne Ton: Stille in Clip-Länge, damit die Spur durchläuft
+                    aparts.append(f"anullsrc=channel_layout={layout}:sample_rate={sr},"
+                                  f"atrim=0:{ins.duration:.3f},asetpts=PTS-STARTPTS[aseg{n}]")
+                alabels.append(f"aseg{n}")
+    if with_video:
+        if len(vlabels) == 1:
+            vparts.append(f"[{vlabels[0]}]null[vcat]")
+        else:
+            vparts.append("".join(f"[{v}]" for v in vlabels) + f"concat=n={len(vlabels)}:v=1:a=0[vcat]")
+    if info["audio"]:
+        if len(alabels) == 1:
+            aparts.append(f"[{alabels[0]}]anull[acat]")
+        else:
+            aparts.append("".join(f"[{a}]" for a in alabels) + f"concat=n={len(alabels)}:v=0:a=1[acat]")
+    return vparts, "vcat", aparts, "acat"
+
+
+def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, tmpdir=None, clips=None,
+                inserts=None, overwrite=False, overwrite_identity=None):
+    """tmpdir=None: nur planen/beschreiben, keine Dateien schreiben. clips: KI-Ausschnitte (plugins.AiClip).
+    inserts: Bibliotheks-Clips (library.Insert), die in die Timeline geschnitten werden.
+    overwrite=True nur, wenn der Nutzer das Überschreiben von out bestätigt hat
+    (mit overwrite_identity = file_identity(out) vor der Bestätigungs-Rückfrage);
+    Plan.commit() sichert die verdrängte Datei dann als _sicherung, sonst
+    weicht es einer vorhandenen Datei nummeriert aus und überschreibt nichts."""
     dur = info["dur"]
     removed = removed_intervals(marks, dur)
     keep = keep_intervals(marks, dur)
     if not keep:
         raise ValueError("Es würde nichts vom Video übrig bleiben.")
+    inserts = [i for i in (inserts or []) if i.at is not None and i.duration > 0.04]
     cutting = bool(removed)
     has_vfx = any(m.kind == "region" and m.rect for m in marks) or active_crop(marks, info, scale) is not None
     has_audio = info["audio"]
     loud = has_audio and loud_target is not None
-    if not cutting and not has_vfx and not loud:
+    if not cutting and not has_vfx and not loud and not inserts:
         raise ValueError("Es ist noch nichts markiert.")
-    plan = Plan()
-    plan.reencode = has_vfx or (cutting and exact)
+    plan = Plan(out, overwrite=overwrite, overwrite_identity=overwrite_identity)
+    plan.reencode = has_vfx or (cutting and exact) or bool(inserts)
     ext = os.path.splitext(out)[1].lower()
     tail = ["-map_metadata", "0"]
     if ext in (".mp4", ".m4v", ".mov"):
         tail += ["-movflags", "+faststart"]
-    tail += ["-progress", "pipe:1", "-nostats", out]
+    tail += ["-progress", "pipe:1", "-nostats"]  # Ziel hängt final() als Temp-Datei an
     base = [FFMPEG, "-hide_banner", "-nostdin", "-y"]
     vname = CODEC_NAME.get(info["vcodec"], info["vcodec"].upper())
 
@@ -481,11 +794,12 @@ def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, 
             args = base + inp + ["-map", "0:v:0"] + (["-map", "0:a:0"] if has_audio else []) + ["-c:v", "copy"]
             if has_audio:
                 if loud:
-                    args += ["-af", f"{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)}"]
+                    args += ["-af", f"{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)},"
+                                    f"aformat=channel_layouts={audio_layout(info)}"]
                     args += audio_encode_args(info)
                 else:
                     args += ["-c:a", "copy"]
-            return args + ["-avoid_negative_ts", "make_zero"] + tail
+            return args + ["-avoid_negative_ts", "make_zero"] + tail + [plan._reserve_tmp()]
 
         plan.final = final
         s = f"Video ({vname}) wird verlustfrei übernommen."
@@ -502,33 +816,58 @@ def plan_export(path, out, info, marks, method, loud_target, scale, kfs, exact, 
 
     ai_args, ai = _ai_inputs(clips, 1)
     vparts, vlabel = video_filters("0:v:0", info, marks, method, scale, ai=ai)
-    if cutting:
-        p, vlabel = _trim_concat(vlabel, keep, True)
-        vparts += p
-    aparts, alabel = (_trim_concat("0:a:0", keep, False) if has_audio and cutting else ([], "0:a:0"))
-    plan.total = sum(b - a for a, b in keep)
+    ins_args, ins_index = [], {}
+    if inserts:
+        for n, ins in enumerate(inserts):
+            ins_args += ["-i", ins.path]
+            ins_index[id(ins)] = 1 + len(clips or []) + n
+        segments = _insert_segments(keep, inserts)
+        sp, vlabel, aparts, alabel = _segment_graph(info, marks, scale, segments, vlabel, ins_index)
+        vparts += sp
+        from .library import timeline_duration
+        plan.total = timeline_duration(segments)
+    else:
+        if cutting:
+            p, vlabel = _trim_concat(vlabel, keep, True)
+            vparts += p
+        aparts, alabel = (_trim_concat("0:a:0", keep, False) if has_audio and cutting else ([], "0:a:0"))
+        plan.total = sum(b - a for a, b in keep)
     venc = video_encode_args(info, gop_from_keyframes(kfs or [], info["fps"]))
     if loud:
-        g = ";".join(aparts + [f"[{alabel}]{loudnorm(loud_target, json_out=True)}[aout]"])
-        plan.analysis = base + ["-i", path, "-filter_complex", g, "-map", "[aout]", "-f", "null",
-                                "-progress", "pipe:1", "-nostats", "-"]
+        if inserts:
+            # Messung über die fertige Tonspur inkl. Clip-Ton (eigene Eingangsliste)
+            a_index = {id(ins): 1 + n for n, ins in enumerate(inserts)}
+            _, _, a_aparts, a_alabel = _segment_graph(info, marks, scale, segments, "0:v:0", a_index,
+                                                      with_video=False)
+            g = ";".join(a_aparts + [f"[{a_alabel}]{loudnorm(loud_target, json_out=True)}[aout]"])
+            a_inputs = ["-i", path] + [a for ins in inserts for a in ("-i", ins.path)]
+            plan.analysis = base + a_inputs + ["-filter_complex", g, "-map", "[aout]", "-f", "null",
+                                               "-progress", "pipe:1", "-nostats", "-"]
+        else:
+            g = ";".join(aparts + [f"[{alabel}]{loudnorm(loud_target, json_out=True)}[aout]"])
+            plan.analysis = base + ["-i", path, "-filter_complex", g, "-map", "[aout]", "-f", "null",
+                                    "-progress", "pipe:1", "-nostats", "-"]
 
     def final(meas):
         ap, al = list(aparts), alabel
         if loud:
-            ap.append(f"[{al}]{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)}[aout]")
+            ap.append(f"[{al}]{loudnorm(loud_target, meas)},aresample={out_sample_rate(info)},"
+                      f"aformat=channel_layouts={audio_layout(info)}[aout]")
             al = "aout"
-        args = base + ["-i", path] + ai_args + ["-filter_complex", ";".join(vparts + ap), "-map", f"[{vlabel}]"]
+        args = base + ["-i", path] + ai_args + ins_args + ["-filter_complex", ";".join(vparts + ap),
+                                                           "-map", f"[{vlabel}]"]
         if has_audio:
             args += ["-map", f"[{al}]" if ap else "0:a:0"]
         args += venc
         if has_audio:
             args += audio_encode_args(info) if ap else ["-c:a", "copy"]
-        return args + tail
+        return args + tail + [plan._reserve_tmp()]
 
     plan.final = final
     br = f"{info['vbitrate'] / 1e6:.1f}".replace(".", ",")
     plan.summary = f"Video wird neu kodiert: {vname}, {br} Mbit/s wie das Original."
+    if inserts:
+        plan.summary += f" {len(inserts)} Bibliotheks-Clip(s) werden eingefügt und auf Format/Bildrate normalisiert."
     plan.mode = f"neu kodiert ({vname}, {br} Mbit/s)"
     plan.size = int((info["vbitrate"] + (info["abitrate"] if has_audio else 0)) * plan.total / 8 * 1.01)
     return plan

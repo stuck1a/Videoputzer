@@ -21,6 +21,9 @@ if not os.path.exists(SRC):
 OUT_AI = os.path.join(TMP, "logo_ki.mp4")
 OUT_DL = os.path.join(TMP, "logo_retusche.mp4")
 OUT_LAMA = os.path.join(TMP, "logo_lama.mp4")
+for _p in (OUT_AI, OUT_DL, OUT_LAMA):  # Commit überschreibt nie, sonst nummeriert er weiter
+    if os.path.exists(_p):
+        os.remove(_p)
 app = QApplication(sys.argv)
 theme.apply(app)
 w = vpapp.MainWindow()
@@ -37,6 +40,14 @@ result = {}
 def fail(msg):
     print("FEHLER:", msg)
     app.exit(1)
+
+
+def committed(plan, fn):
+    """on_ok-Callback: Temp-Ergebnis erst ans Ziel committen, dann weiter."""
+    def go():
+        plan.commit()
+        fn()
+    return go
 
 
 def step1():
@@ -68,7 +79,7 @@ def wait_preview():
     result["ki_schritte_export"] = len(steps) - 1
     t_start["export"] = time.time()
     w.chk_loud.setChecked(False)
-    w.run_steps(steps, export_dl)
+    w.run_steps(steps, committed(plan, export_dl))
 
 
 def export_dl():
@@ -81,7 +92,7 @@ def export_dl():
     plan = w.current_plan(OUT_LAMA, w.tmpdir(), clips)
     steps = w.ai_steps(clips) + [("Video wird erstellt …", lambda log: plan.final(None), plan.total)]
     t_start["lama"] = time.time()
-    w.run_steps(steps, export_delogo)
+    w.run_steps(steps, committed(plan, export_delogo))
 
 
 def export_delogo():
@@ -89,7 +100,8 @@ def export_delogo():
     reg = next(m for m in w.marks if m.kind == "region")
     w.set_method(reg, "delogo")
     plan = w.current_plan(OUT_DL, w.tmpdir(), [])
-    w.run_steps([("Video wird erstellt …", lambda log: plan.final(None), plan.total)], compare)
+    w.run_steps([("Video wird erstellt …", lambda log: plan.final(None), plan.total)],
+                committed(plan, compare))
 
 
 def compare():
